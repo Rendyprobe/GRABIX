@@ -34,6 +34,21 @@ Seluruh proses berjalan **100% lokal di perangkatmu** tanpa server eksternal dan
 
 ## Cara Memasang (Load Unpacked)
 
+### Unduh dari GitHub Releases
+
+1. Buka halaman [Releases terbaru](https://github.com/Rendyprobe/GRABIX/releases/latest) dan unduh `GRABIX-vX.Y.Z.zip` pada bagian **Assets**.
+2. Ekstrak ZIP ke folder yang mudah ditemukan. Jangan pilih file ZIP langsung.
+3. Buka halaman ekstensi di browser:
+   - Chrome: `chrome://extensions`
+   - Edge: `edge://extensions`
+   - Brave: `brave://extensions`
+4. Aktifkan **Developer mode** (Mode Pengembang), lalu klik **Load unpacked** (Muat yang belum dikemas).
+5. Pilih folder hasil ekstraksi yang berisi `manifest.json`, lalu sematkan ikon GRABIX ke toolbar.
+
+Rilis GitHub menyediakan ZIP untuk **Load unpacked**. Format `.crx` biasanya dipakai untuk distribusi melalui Chrome Web Store; pemasangan `.crx` langsung dibatasi oleh browser dan membutuhkan paket yang ditandatangani dengan kunci extension.
+
+### Pasang dari source
+
 1. Clone atau unduh repository ini:
    ```bash
    git clone https://github.com/Rendyprobe/GRABIX.git
