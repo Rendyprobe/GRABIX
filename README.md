@@ -50,12 +50,12 @@ Seluruh proses berjalan **100% lokal di perangkatmu** tanpa server eksternal dan
 
 #### Aktifkan unduhan YouTube
 
-Unduhan YouTube membutuhkan Python 3 dan helper lokal dari folder `youtube-helper`. Jalankan dari folder extension yang sudah diekstrak:
+Unduhan YouTube membutuhkan Python 3.11+, helper lokal dari folder `youtube-helper`, serta runtime JavaScript seperti [Deno](https://deno.com/). `ffmpeg` disarankan agar track video dan audio kualitas tinggi bisa digabung:
 
-- Windows: buka PowerShell, jalankan `py -3 -m pip install -r youtube-helper/requirements.txt`, lalu buka `youtube-helper/start-windows.bat`.
-- Linux/macOS: jalankan `python3 -m pip install -r youtube-helper/requirements.txt`, lalu `bash youtube-helper/start-linux-macos.sh`.
+- Windows: buka PowerShell, jalankan `py -3.11 -m pip install -r youtube-helper/requirements.txt`, lalu buka `youtube-helper/start-windows.bat`.
+- Linux/macOS: jalankan `python3.11 -m pip install -r youtube-helper/requirements.txt`, lalu `bash youtube-helper/start-linux-macos.sh`.
 
-Biarkan jendela helper tetap terbuka selama mengunduh. GRABIX menyimpan hasil ke folder `Downloads/GRABIX`. FFmpeg opsional; jika tersedia, helper dapat menggabungkan kualitas video dan audio terpisah.
+Biarkan jendela helper tetap terbuka selama mengunduh. GRABIX menyimpan hasil ke folder `Downloads/GRABIX`. Tanpa FFmpeg, helper mencoba memilih format MP4 gabungan yang tersedia.
 
 Rilis GitHub menyediakan ZIP untuk **Load unpacked**. Format `.crx` biasanya dipakai untuk distribusi melalui Chrome Web Store; pemasangan `.crx` langsung dibatasi oleh browser dan membutuhkan paket yang ditandatangani dengan kunci extension.
 
