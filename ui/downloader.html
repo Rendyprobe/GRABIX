@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GRABIX — HLS Stream Assembler</title>
+  <link rel="stylesheet" href="liquid-glass.css" />
+  <link rel="stylesheet" href="downloader.css" />
+</head>
+<body>
+  <div class="aurora-backdrop" aria-hidden="true">
+    <div class="aurora-orb aurora-orb--cyan"></div>
+    <div class="aurora-orb aurora-orb--violet"></div>
+    <div class="aurora-orb aurora-orb--pink"></div>
+  </div>
+
+  <div class="studio-wrap">
+    <!-- Top Header -->
+    <header class="studio-header glass-surface">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 36 36" width="30" height="30" fill="none">
+            <path d="M9.5 11.2A11.5 11.5 0 0 1 28.8 14.5" stroke="rgba(255,255,255,0.65)" stroke-width="2" stroke-linecap="round" />
+            <path d="M26.5 24.8A11.5 11.5 0 0 1 7.2 21.5" stroke="rgba(255,255,255,0.35)" stroke-width="2" stroke-linecap="round" />
+            <path d="M12.2 15.6L18 22.8L23.8 15.6" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M18 8.2V19.8" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" />
+            <circle cx="18" cy="27.2" r="2.2" fill="#f43f5e" />
+          </svg>
+        </div>
+        <div>
+          <h1 class="studio-title">GRABIX HLS Assembler</h1>
+          <p class="studio-sub">Urai playlist .m3u8, unduh segmen paralel, dan rakit menjadi video utuh langsung di browser.</p>
+        </div>
+      </div>
+
+      <button id="copyCliBtn" class="glass-btn glass-btn--sm" title="Salin perintah yt-dlp">
+        Salin yt-dlp
+      </button>
+    </header>
+
+    <!-- Source Input Card -->
+    <section class="panel glass-surface">
+      <div class="field-grid">
+        <div class="field field--wide">
+          <label for="playlistUrlInput">URL Playlist HLS (.m3u8)</label>
+          <div class="input-row">
+            <input id="playlistUrlInput" type="url" class="glass-input" placeholder="https://example.com/stream/master.m3u8" />
+            <button id="parseBtn" class="glass-btn glass-btn--primary">Urai Playlist</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="refererInput">Referer (opsional)</label>
+          <input id="refererInput" type="url" class="glass-input" placeholder="https://situs-asal.com/" />
+        </div>
+
+        <div class="field">
+          <label for="filenameInput">Nama File Output</label>
+          <input id="filenameInput" type="text" class="glass-input" placeholder="video-grabix" />
+        </div>
+      </div>
+
+      <div id="statusBanner" class="status-banner" hidden></div>
+    </section>
+
+    <!-- Master Playlist Variant Picker -->
+    <section id="variantSection" class="panel glass-surface" hidden>
+      <div class="panel-head">
+        <h2>Pilih Kualitas Stream</h2>
+        <span class="muted-note" id="variantCount">0 varian</span>
+      </div>
+      <div id="variantList" class="variant-grid"></div>
+    </section>
+
+    <!-- Stream Summary & Controls -->
+    <section id="streamSection" class="panel glass-surface" hidden>
+      <div class="panel-head">
+        <h2>Detail Aliran & Perakitan</h2>
+        <div id="streamBadges" class="badge-row"></div>
+      </div>
+
+      <div class="stats-grid">
+        <div class="stat-card glass-card">
+          <div class="stat-label">Total Segmen</div>
+          <div class="stat-value" id="statSegments">0</div>
+        </div>
+        <div class="stat-card glass-card">
+          <div class="stat-label">Durasi</div>
+          <div class="stat-value" id="statDuration">—</div>
+        </div>
+        <div class="stat-card glass-card">
+          <div class="stat-label">Format Output</div>
+          <div class="stat-value" id="statFormat">.ts</div>
+        </div>
+        <div class="stat-card glass-card">
+          <div class="stat-label">Konkurensi</div>
+          <div class="stat-value">
+            <select id="concurrencySelect" class="glass-select">
+              <option value="2">2 thread</option>
+              <option value="4">4 thread</option>
+              <option value="6" selected>6 thread</option>
+              <option value="8">8 thread</option>
+              <option value="10">10 thread</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <!-- Progress -->
+      <div class="progress-wrap">
+        <div class="progress-meta">
+          <span id="progressStatus">Siap mengunduh</span>
+          <span id="progressNumbers">0% • 0 B • 0 KB/s</span>
+        </div>
+        <div class="progress-track">
+          <div id="progressBar" class="progress-fill" style="width: 0%"></div>
+        </div>
+        <div class="progress-sub" id="progressEta">Estimasi sisa waktu: —</div>
+      </div>
+
+      <!-- Controls -->
+      <div class="action-bar">
+        <button id="startStreamBtn" class="glass-btn glass-btn--primary">
+          Unduh & Simpan ke Disk
+        </button>
+        <button id="startBlobBtn" class="glass-btn">
+          Unduh via Memori (Blob)
+        </button>
+        <button id="pauseBtn" class="glass-btn" hidden>Jeda</button>
+        <button id="cancelBtn" class="glass-btn glass-btn--danger" hidden>Batalkan</button>
+      </div>
+
+      <!-- Visual Segment Map -->
+      <div class="segment-map-wrap">
+        <div class="segment-map-head">
+          <span>Peta Segmen</span>
+          <div class="legend">
+            <span><i class="dot dot--pending"></i>Menunggu</span>
+            <span><i class="dot dot--active"></i>Unduh</span>
+            <span><i class="dot dot--done"></i>Selesai</span>
+            <span><i class="dot dot--error"></i>Gagal</span>
+          </div>
+        </div>
+        <div id="segmentMap" class="segment-map"></div>
+      </div>
+    </section>
+  </div>
+
+  <div id="toast" class="glass-toast"></div>
+  <script type="module" src="downloader.js"></script>
+</body>
+</html>

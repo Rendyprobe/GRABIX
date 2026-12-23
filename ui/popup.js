@@ -1,0 +1,636 @@
+import {
+  formatBytes,
+  formatDuration,
+  formatSpeed,
+  getHostname,
+  sanitizeFilename,
+  suggestFilename,
+  buildYtDlpCommand,
+  computeMainScore,
+  isLikelyPreviewUrl
+} from '../lib/media-utils.js';
+import { parseM3u8 } from '../lib/m3u8-parser.js';
+import { HlsDownloadEngine } from '../lib/hls-downloader.js';
+import { injectLiquidGlassFilters } from './glass-filters.js';
+
+injectLiquidGlassFilters();
+
+let activeTab = null;
+let allItems = [];
+let videoHint = null;
+let currentFilter = 'all';
+let searchQuery = '';
+let mainOnly = true;
+let probeRefreshTimer = null;
+
+// Inline HLS Drawer state
+let currentJob = null;
+let currentPlaylist = null;
+let activeRuleIds = [];
+let activeEngine = null;
+let segCells = [];
+
+// List view refs
+const listViewEl = document.getElementById('listView');
+const tabStatusEl = document.getElementById('tabStatus');
+const mediaListEl = document.getElementById('mediaList');
+const mediaCountEl = document.getElementById('mediaCount');
+const searchInputEl = document.getElementById('searchInput');
+const mainOnlyToggleEl = document.getElementById('mainOnlyToggle');
+const filterTabsEl = document.getElementById('filterTabs');
+const refreshBtnEl = document.getElementById('refreshBtn');
+const clearBtnEl = document.getElementById('clearBtn');
+const openCustomHlsBtnEl = document.getElementById('openCustomHlsBtn');
+
+// Drawer view refs
+const hlsDrawerEl = document.getElementById('hlsDrawer');
+const backToListBtnEl = document.getElementById('backToListBtn');
+const popOutTabBtnEl = document.getElementById('popOutTabBtn');
+const drawerCopyCliBtnEl = document.getElementById('drawerCopyCliBtn');
+const playlistUrlInput = document.getElementById('playlistUrlInput');
+const filenameInput = document.getElementById('filenameInput');
+const concurrencySelect = document.getElementById('concurrencySelect');
+const parseBtn = document.getElementById('parseBtn');
+const statusBanner = document.getElementById('statusBanner');
+
+const variantSection = document.getElementById('variantSection');
+const variantCount = document.getElementById('variantCount');
+const variantList = document.getElementById('variantList');
+
+const streamSection = document.getElementById('streamSection');
+const streamMetaLine = document.getElementById('streamMetaLine');
+const streamBadges = document.getElementById('streamBadges');
+const progressStatus = document.getElementById('progressStatus');
+const progressPercent = document.getElementById('progressPercent');
+const progressBar = document.getElementById('progressBar');
+const progressDetails = document.getElementById('progressDetails');
+const startStreamBtn = document.getElementById('startStreamBtn');
+const startBlobBtn = document.getElementById('startBlobBtn');
+const pauseBtn = document.getElementById('pauseBtn');
+const cancelBtn = document.getElementById('cancelBtn');
+const segmentMap = document.getElementById('segmentMap');
+const toastEl = document.getElementById('toast');
+
+let toastTimer = null;
+function showToast(msg) {
+  toastEl.textContent = msg;
+  toastEl.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2200);
+}
+
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function getScoredAndFilteredItems() {
+  const hasHls = allItems.some((i) => i.kind === 'hls');
+
+  // Attach ground-truth-aware heuristic score to each item
+  const scored = allItems
+    .filter((item) => !(hasHls && item.kind === 'segment'))
+    .map((item) => ({ ...item, _score: computeMainScore(item, videoHint) }))
+    .sort((a, b) => {
+      if (b._score !== a._score) return b._score - a._score;
+      return b.timestamp - a.timestamp;
+    });
+
+  // Identify the top main candidate
+  const topScore = scored[0]?._score ?? 0;
+  const topId = scored[0] && topScore >= 20 ? scored[0].id : null;
+
+  return scored.filter((item) => {
+    if (currentFilter !== 'all' && item.kind !== currentFilter) return false;
+
+    if (mainOnly) {
+      // Always hide child variant playlists already grouped under a master head
+      if (item.isChildPlaylist) return false;
+      // Filter out obvious previews/ads
+      if (isLikelyPreviewUrl(item.url)) return false;
+
+      if (item.kind === 'hls') {
+        // Hide short non-live HLS ads/previews (< 15s or <= 3 segments)
+        if (!item.isLive && item.totalDuration > 0 && item.totalDuration < 15) return false;
+        if (!item.isLive && item.segmentCount > 0 && item.segmentCount <= 3) return false;
+      } else if (item.kind !== 'dash') {
+        if (item.size > 0 && item.size < 300 * 1024) return false;
+        if (item.duration > 0 && item.duration < 10) return false;
+        if (item.width > 0 && item.height > 0 && item.width * item.height < 280 * 180) return false;
+      }
+
+      // If we have a strong HLS Master Head or main video, suppress much weaker items
+      if (topScore >= 120 && item.id !== topId && item._score < topScore - 90) {
+        return false;
+      }
+    }
+
+    if (searchQuery) {
+      const hay = `${item.filename} ${item.pageTitle} ${item.url}`.toLowerCase();
+      if (!hay.includes(searchQuery)) return false;
+    }
+    return true;
+  }).map((item) => ({ ...item, _isTop: item.id === topId }));
+}
+
+function renderBadge(item) {
+  if (item.kind === 'hls' && item.hlsRole === 'master') {
+    return '<span class="glass-badge glass-badge--master">KEPALA HLS</span>';
+  }
+  const map = {
+    hls: ['HLS', 'glass-badge--hls'],
+    dash: ['DASH', 'glass-badge--dash'],
+    video: ['VIDEO', 'glass-badge--video'],
+    audio: ['AUDIO', 'glass-badge--audio'],
+    segment: ['SEG', '']
+  };
+  const [label, cls] = map[item.kind] || ['MEDIA', ''];
+  return `<span class="glass-badge ${cls}">${label}</span>`;
+}
+
+function render() {
+  const items = getScoredAndFilteredItems();
+  mediaCountEl.textContent = `${items.length}`;
+
+  if (items.length === 0) {
+    mediaListEl.innerHTML = `
+      <div class="empty-state glass-card">
+        <div class="empty-icon">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="4" width="20" height="16" rx="3" />
+            <polygon points="10 9 15 12 10 15 10 9" />
+          </svg>
+        </div>
+        <div class="empty-title">Belum ada video utama</div>
+        <div class="empty-desc">
+          Putar video utama di halaman ini, atau matikan filter <strong>Utama</strong> untuk melihat semua media.
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  mediaListEl.innerHTML = items.map((item) => {
+    const title = item.pageTitle && item._isTop ? item.pageTitle : (item.filename || item.pageTitle || 'media');
+    const host = getHostname(item.url);
+    const metaParts = [];
+    if (host) metaParts.push(escapeHtml(host));
+    if (item.variantCount > 0) metaParts.push(`${item.variantCount} kualitas`);
+    const maxW = item.maxWidth || item.width || 0;
+    const maxH = item.maxHeight || item.height || 0;
+    if (maxW > 0 && maxH > 0) metaParts.push(`${maxH}p`);
+    const dur = item.totalDuration || item.duration || 0;
+    if (dur > 0) metaParts.push(formatDuration(dur));
+    if (item.segmentCount > 0) metaParts.push(`${item.segmentCount} seg`);
+    if (item.size > 0 && item.kind !== 'hls') metaParts.push(formatBytes(item.size));
+    if (item.isChildPlaylist) metaParts.push('varian anak');
+    if (item.probeState === 'probing') metaParts.push('menganalisis…');
+
+    const isHls = item.kind === 'hls';
+    const primaryLabel = isHls ? 'Urai & Unduh' : 'Unduh';
+
+    return `
+      <article class="media-item glass-card ${item._isTop ? 'media-item--main' : ''}" data-id="${escapeHtml(item.id)}">
+        <div class="media-info">
+          <div class="media-name" title="${escapeHtml(item.url)}">${escapeHtml(title)}</div>
+          <div class="media-meta">
+            ${item._isTop ? '<span class="glass-badge glass-badge--main">UTAMA</span>' : ''}
+            ${renderBadge(item)}
+            ${item.isLive ? '<span class="glass-badge glass-badge--dash">LIVE</span>' : ''}
+            <span>${metaParts.join(' • ') || 'siap diunduh'}</span>
+          </div>
+        </div>
+        <div class="media-actions">
+          <button class="glass-btn glass-btn--primary glass-btn--sm" data-action="${isHls ? 'hls' : 'download'}" data-id="${escapeHtml(item.id)}">
+            ${primaryLabel}
+          </button>
+          <button class="glass-btn glass-btn--sm" data-action="copy-url" data-id="${escapeHtml(item.id)}" title="Salin URL">URL</button>
+          <button class="glass-btn glass-btn--sm" data-action="copy-cli" data-id="${escapeHtml(item.id)}" title="Salin perintah yt-dlp">CLI</button>
+        </div>
+      </article>
+    `;
+  }).join('');
+}
+
+async function loadMedia() {
+  if (!activeTab?.id) return;
+  const res = await chrome.runtime.sendMessage({
+    type: 'GET_TAB_MEDIA',
+    tabId: activeTab.id
+  });
+  if (res?.ok) {
+    allItems = res.items || [];
+    videoHint = res.videoHint || null;
+    render();
+
+    // Auto-refresh once shortly if background HLS probing is still running
+    clearTimeout(probeRefreshTimer);
+    if (allItems.some((i) => i.probeState === 'probing')) {
+      probeRefreshTimer = setTimeout(loadMedia, 1200);
+    }
+  }
+}
+
+/* ================= Inline HLS Drawer Logic ================= */
+
+function showBanner(msg, type = 'ok') {
+  statusBanner.textContent = msg;
+  statusBanner.className = `status-banner ${type}`;
+  statusBanner.hidden = false;
+}
+
+async function applyHeaderRuleForUrl(urlStr) {
+  const referer = currentJob?.referer || activeTab?.url || '';
+  if (!referer || !urlStr) return;
+  try {
+    const u = new URL(urlStr);
+    const origin = (() => {
+      try { return new URL(referer).origin; } catch { return ''; }
+    })();
+    const res = await chrome.runtime.sendMessage({
+      type: 'APPLY_HEADER_RULE',
+      host: u.hostname,
+      referer,
+      origin
+    });
+    if (res?.ok && res.ruleId && !activeRuleIds.includes(res.ruleId)) {
+      activeRuleIds.push(res.ruleId);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function cleanupHeaderRules() {
+  for (const id of activeRuleIds) {
+    try {
+      await chrome.runtime.sendMessage({ type: 'CLEAR_HEADER_RULE', ruleId: id });
+    } catch {
+      // ignore
+    }
+  }
+  activeRuleIds = [];
+}
+
+function openHlsDrawer(item) {
+  currentJob = item || { url: '', pageTitle: activeTab?.title || 'grabix-video', referer: activeTab?.url || '' };
+  currentPlaylist = null;
+  playlistUrlInput.value = currentJob.url || '';
+  filenameInput.value = sanitizeFilename(currentJob.pageTitle || 'grabix-video');
+  variantSection.hidden = true;
+  streamSection.hidden = true;
+  statusBanner.hidden = true;
+
+  listViewEl.classList.add('hidden-left');
+  hlsDrawerEl.classList.add('open');
+  hlsDrawerEl.setAttribute('aria-hidden', 'false');
+
+  if (currentJob.url) {
+    handleParse();
+  }
+}
+
+function closeHlsDrawer() {
+  if (activeEngine) {
+    activeEngine.cancel();
+    activeEngine = null;
+  }
+  cleanupHeaderRules();
+  hlsDrawerEl.classList.remove('open');
+  hlsDrawerEl.setAttribute('aria-hidden', 'true');
+  listViewEl.classList.remove('hidden-left');
+}
+
+async function fetchPlaylistText(url) {
+  await applyHeaderRuleForUrl(url);
+  const res = await fetch(url, { credentials: 'include' });
+  if (!res.ok) {
+    throw new Error(`Gagal memuat playlist (HTTP ${res.status})`);
+  }
+  return await res.text();
+}
+
+function renderVariants(master) {
+  variantSection.hidden = false;
+  variantCount.textContent = `${master.variants.length} varian`;
+
+  variantList.innerHTML = master.variants.map((v, idx) => `
+    <button type="button" class="variant-chip" data-idx="${idx}">
+      ${escapeHtml(v.label)}
+    </button>
+  `).join('');
+
+  variantList.querySelectorAll('.variant-chip').forEach((chip) => {
+    chip.addEventListener('click', async () => {
+      variantList.querySelectorAll('.variant-chip').forEach((c) => c.classList.remove('active'));
+      chip.classList.add('active');
+      const v = master.variants[parseInt(chip.dataset.idx, 10)];
+      if (v) await loadMediaPlaylist(v.url);
+    });
+  });
+
+  const first = variantList.querySelector('.variant-chip');
+  if (first) first.click();
+}
+
+function renderSegmentMap(total) {
+  const capped = Math.min(total, 300);
+  segCells = [];
+  segmentMap.innerHTML = '';
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i < capped; i++) {
+    const div = document.createElement('div');
+    div.className = 'seg-cell';
+    segCells.push(div);
+    frag.appendChild(div);
+  }
+  segmentMap.appendChild(frag);
+}
+
+function renderMediaPlaylist(playlist) {
+  currentPlaylist = playlist;
+  streamSection.hidden = false;
+
+  const outExt = playlist.isFmp4 ? '.mp4' : '.ts';
+  streamMetaLine.textContent = `${playlist.segments.length} segmen • ${formatDuration(playlist.totalDuration)} • ${outExt}`;
+
+  const badges = [];
+  if (playlist.isLive) badges.push('<span class="glass-badge glass-badge--dash">LIVE</span>');
+  if (playlist.unsupportedDrm) {
+    badges.push('<span class="glass-badge glass-badge--warn">DRM</span>');
+  } else if (playlist.encrypted) {
+    badges.push('<span class="glass-badge glass-badge--video">AES-128</span>');
+  }
+  streamBadges.innerHTML = badges.join('');
+
+  progressBar.style.width = '0%';
+  progressStatus.textContent = playlist.unsupportedDrm ? 'DRM tidak didukung' : 'Siap';
+  progressPercent.textContent = '0%';
+  progressDetails.textContent = '0 B • 0 KB/s • ETA —';
+
+  startStreamBtn.disabled = playlist.unsupportedDrm || playlist.segments.length === 0;
+  startBlobBtn.disabled = playlist.unsupportedDrm || playlist.segments.length === 0;
+
+  if (playlist.unsupportedDrm) {
+    showBanner(playlist.drmReason || 'Stream DRM tidak didukung.', 'error');
+  } else if (playlist.isLive) {
+    showBanner('Live stream terdeteksi. Segmen saat ini yang akan dirakit.', 'warn');
+  } else {
+    showBanner(`Siap merakit ${playlist.segments.length} segmen ke ${outExt}.`, 'ok');
+  }
+
+  renderSegmentMap(playlist.segments.length);
+}
+
+async function loadMediaPlaylist(url) {
+  try {
+    showBanner('Memuat segmen…', 'ok');
+    const text = await fetchPlaylistText(url);
+    const parsed = parseM3u8(text, url);
+    if (parsed.type === 'media') {
+      if (parsed.segments[0]?.url) {
+        await applyHeaderRuleForUrl(parsed.segments[0].url);
+      }
+      renderMediaPlaylist(parsed);
+    } else if (parsed.type === 'master') {
+      renderVariants(parsed);
+    }
+  } catch (err) {
+    showBanner(err.message || 'Gagal memuat playlist.', 'error');
+  }
+}
+
+async function handleParse() {
+  const url = playlistUrlInput.value.trim();
+  if (!url) {
+    showBanner('Masukkan URL .m3u8 terlebih dahulu.', 'warn');
+    return;
+  }
+
+  variantSection.hidden = true;
+  streamSection.hidden = true;
+  parseBtn.disabled = true;
+  parseBtn.textContent = '…';
+
+  try {
+    const text = await fetchPlaylistText(url);
+    const parsed = parseM3u8(text, url);
+    if (parsed.type === 'master') {
+      if (parsed.variants.length === 0) throw new Error('Master playlist kosong.');
+      renderVariants(parsed);
+    } else {
+      if (parsed.segments[0]?.url) {
+        await applyHeaderRuleForUrl(parsed.segments[0].url);
+      }
+      renderMediaPlaylist(parsed);
+    }
+  } catch (err) {
+    showBanner(err.message || 'Gagal mengurai playlist HLS.', 'error');
+  } finally {
+    parseBtn.disabled = false;
+    parseBtn.textContent = 'Urai';
+  }
+}
+
+function setRunningUi(running) {
+  startStreamBtn.disabled = running;
+  startBlobBtn.disabled = running;
+  parseBtn.disabled = running;
+  pauseBtn.hidden = !running;
+  cancelBtn.hidden = !running;
+  pauseBtn.textContent = 'Jeda';
+}
+
+async function startDownload(useDiskStream) {
+  if (!currentPlaylist || currentPlaylist.unsupportedDrm) return;
+
+  const ext = currentPlaylist.isFmp4 ? '.mp4' : '.ts';
+  const baseName = sanitizeFilename(filenameInput.value || currentJob?.pageTitle || 'grabix-video');
+  const fullFilename = baseName.toLowerCase().endsWith(ext) ? baseName : `${baseName}${ext}`;
+
+  let writable = null;
+  if (useDiskStream && typeof window.showSaveFilePicker === 'function') {
+    try {
+      const handle = await window.showSaveFilePicker({
+        suggestedName: fullFilename,
+        types: [{
+          description: currentPlaylist.isFmp4 ? 'MP4 Video' : 'MPEG-TS Video',
+          accept: { [currentPlaylist.isFmp4 ? 'video/mp4' : 'video/mp2t']: [ext] }
+        }]
+      });
+      writable = await handle.createWritable();
+    } catch (err) {
+      if (err.name === 'AbortError') return;
+      showToast('Beralih ke mode Blob');
+    }
+  }
+
+  segCells.forEach((c) => { c.className = 'seg-cell'; });
+  setRunningUi(true);
+
+  const engine = new HlsDownloadEngine(currentPlaylist, {
+    concurrency: parseInt(concurrencySelect.value, 10) || 6,
+    onStatus: (text) => { progressStatus.textContent = text; },
+    onSegmentState: (idx, state) => {
+      if (segCells[idx]) segCells[idx].className = `seg-cell ${state}`;
+    },
+    onProgress: ({ completed, failed, total, percent, bytes, speed, etaSec }) => {
+      progressBar.style.width = `${percent}%`;
+      progressPercent.textContent = `${percent}%`;
+      progressDetails.textContent = `${completed}/${total}${failed ? ` (${failed} gagal)` : ''} • ${formatBytes(bytes)} • ${formatSpeed(speed)} • ETA ${formatDuration(etaSec)}`;
+    }
+  });
+
+  activeEngine = engine;
+  try {
+    const result = await engine.start({ writable, filename: fullFilename });
+    if (result?.cancelled) {
+      showBanner('Unduhan dibatalkan.', 'warn');
+    } else {
+      showBanner(`Selesai! ${result.completed}/${result.total} segmen (${formatBytes(result.bytes)}).`, result.failed ? 'warn' : 'ok');
+      showToast('Video berhasil dirakit!');
+    }
+  } catch (err) {
+    showBanner(err.message || 'Gagal mengunduh segmen.', 'error');
+  } finally {
+    activeEngine = null;
+    setRunningUi(false);
+  }
+}
+
+/* ================= Event Listeners ================= */
+
+mediaListEl.addEventListener('click', async (e) => {
+  const btn = e.target.closest('button[data-action]');
+  if (!btn) return;
+  const id = btn.dataset.id;
+  const action = btn.dataset.action;
+  const item = allItems.find((i) => i.id === id);
+  if (!item) return;
+
+  if (action === 'hls') {
+    openHlsDrawer(item);
+  } else if (action === 'download') {
+    const filename = suggestFilename(item);
+    const res = await chrome.runtime.sendMessage({
+      type: 'DOWNLOAD_DIRECT',
+      url: item.url,
+      filename
+    });
+    showToast(res?.ok ? 'Unduhan dimulai!' : (res?.error || 'Gagal mengunduh'));
+  } else if (action === 'copy-url') {
+    await navigator.clipboard.writeText(item.url);
+    showToast('URL disalin');
+  } else if (action === 'copy-cli') {
+    await navigator.clipboard.writeText(buildYtDlpCommand(item));
+    showToast('Perintah yt-dlp disalin');
+  }
+});
+
+filterTabsEl.addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-filter]');
+  if (!btn) return;
+  filterTabsEl.querySelectorAll('button').forEach((b) => b.classList.remove('active'));
+  btn.classList.add('active');
+  currentFilter = btn.dataset.filter;
+  render();
+});
+
+searchInputEl.addEventListener('input', (e) => {
+  searchQuery = e.target.value.trim().toLowerCase();
+  render();
+});
+
+mainOnlyToggleEl.addEventListener('change', (e) => {
+  mainOnly = e.target.checked;
+  render();
+});
+
+refreshBtnEl.addEventListener('click', () => {
+  loadMedia();
+  showToast('Daftar diperbarui');
+});
+
+clearBtnEl.addEventListener('click', async () => {
+  if (!activeTab?.id) return;
+  await chrome.runtime.sendMessage({ type: 'CLEAR_TAB_MEDIA', tabId: activeTab.id });
+  allItems = [];
+  render();
+  showToast('Daftar dibersihkan');
+});
+
+openCustomHlsBtnEl.addEventListener('click', () => {
+  openHlsDrawer({
+    url: '',
+    pageTitle: activeTab?.title || 'grabix-video',
+    referer: activeTab?.url || ''
+  });
+});
+
+backToListBtnEl.addEventListener('click', closeHlsDrawer);
+parseBtn.addEventListener('click', handleParse);
+playlistUrlInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') handleParse();
+});
+startStreamBtn.addEventListener('click', () => startDownload(true));
+startBlobBtn.addEventListener('click', () => startDownload(false));
+
+pauseBtn.addEventListener('click', () => {
+  if (!activeEngine) return;
+  if (activeEngine.paused) {
+    activeEngine.resume();
+    pauseBtn.textContent = 'Jeda';
+  } else {
+    activeEngine.pause();
+    pauseBtn.textContent = 'Lanjut';
+  }
+});
+
+cancelBtn.addEventListener('click', () => {
+  if (activeEngine) activeEngine.cancel();
+});
+
+drawerCopyCliBtnEl.addEventListener('click', async () => {
+  const url = currentPlaylist?.url || playlistUrlInput.value.trim();
+  if (!url) return showToast('Belum ada URL');
+  const cmd = buildYtDlpCommand({
+    url,
+    referer: currentJob?.referer || activeTab?.url || '',
+    pageTitle: filenameInput.value.trim() || 'video'
+  });
+  await navigator.clipboard.writeText(cmd);
+  showToast('Perintah yt-dlp disalin');
+});
+
+popOutTabBtnEl.addEventListener('click', async () => {
+  const item = {
+    ...(currentJob || {}),
+    url: playlistUrlInput.value.trim() || currentJob?.url || '',
+    pageTitle: filenameInput.value.trim() || currentJob?.pageTitle || 'grabix-video',
+    referer: currentJob?.referer || activeTab?.url || ''
+  };
+  await chrome.runtime.sendMessage({ type: 'OPEN_HLS_DOWNLOADER', item });
+  window.close();
+});
+
+window.addEventListener('beforeunload', () => {
+  cleanupHeaderRules();
+});
+
+async function init() {
+  const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+  activeTab = tabs[0] || null;
+  if (activeTab) {
+    tabStatusEl.textContent = activeTab.title || getHostname(activeTab.url) || 'Tab aktif';
+    await loadMedia();
+  } else {
+    tabStatusEl.textContent = 'Tidak ada tab aktif';
+    render();
+  }
+}
+
+init();

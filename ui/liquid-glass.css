@@ -1,0 +1,352 @@
+/* ============================================================
+ * GRABIX — Minimal Space × Liquid Glass Design System
+ * Disciplined palette:
+ * - Obsidian space base (#09090d) + single subtle red glow
+ * - Pure translucent white glass + Snell's-law refraction
+ * - Single signature accent: Crisp Red (#e11d48)
+ * ============================================================ */
+
+:root {
+  --bg-space: #09090d;
+
+  --glass-bg: rgba(255, 255, 255, 0.06);
+  --glass-bg-hover: rgba(255, 255, 255, 0.1);
+  --glass-border: rgba(255, 255, 255, 0.14);
+  --glass-border-strong: rgba(255, 255, 255, 0.26);
+
+  --text-primary: #f8fafc;
+  --text-secondary: rgba(226, 232, 240, 0.7);
+  --text-muted: rgba(148, 163, 184, 0.6);
+
+  --accent: #e11d48;
+  --accent-bright: #f43f5e;
+  --accent-soft: rgba(225, 29, 72, 0.18);
+  --accent-border: rgba(244, 63, 94, 0.45);
+
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
+  --radius-pill: 999px;
+
+  --shadow-glass:
+    0 12px 32px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.04);
+
+  --shadow-glass-sm:
+    0 6px 18px rgba(0, 0, 0, 0.32),
+    inset 0 1px 0 rgba(255, 255, 255, 0.2);
+
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html, body {
+  font-family: var(--font-sans);
+  color: var(--text-primary);
+  background: var(--bg-space);
+  -webkit-font-smoothing: antialiased;
+  font-feature-settings: "tnum" 1;
+}
+
+/* Clean deep space backdrop: sparse stars + one subtle red glow */
+.aurora-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+  background:
+    radial-gradient(1px 1px at 16% 24%, rgba(255, 255, 255, 0.55), transparent),
+    radial-gradient(1px 1px at 38% 12%, rgba(255, 255, 255, 0.4), transparent),
+    radial-gradient(1.2px 1.2px at 76% 18%, rgba(255, 255, 255, 0.5), transparent),
+    radial-gradient(1px 1px at 88% 58%, rgba(255, 255, 255, 0.35), transparent),
+    radial-gradient(1px 1px at 22% 76%, rgba(255, 255, 255, 0.35), transparent),
+    radial-gradient(1px 1px at 62% 84%, rgba(255, 255, 255, 0.4), transparent),
+    radial-gradient(circle at 86% 6%, rgba(225, 29, 72, 0.22), transparent 52%),
+    var(--bg-space);
+}
+
+.aurora-orb {
+  display: none;
+}
+
+/* Pure Liquid Glass Surface */
+.glass-surface {
+  position: relative;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow-glass);
+  backdrop-filter: url(#liquid-glass-refract) blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
+}
+
+/* Subtle cursor specular highlight only (no rainbow borders) */
+.glass-surface::after,
+.glass-card::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: radial-gradient(
+    140px circle at var(--mx, 50%) var(--my, 0%),
+    rgba(255, 255, 255, 0.09),
+    transparent 68%
+  );
+  opacity: 0;
+  transition: opacity 0.22s ease;
+}
+
+.glass-surface:hover::after,
+.glass-card:hover::after {
+  opacity: 1;
+}
+
+/* Clean Frosted Glass Card */
+.glass-card {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--radius-md);
+  background: var(--glass-bg);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow-glass-sm);
+  backdrop-filter: blur(18px) saturate(135%);
+  -webkit-backdrop-filter: blur(18px) saturate(135%);
+  transition: transform 0.22s var(--ease-spring), background 0.2s ease, border-color 0.2s ease;
+}
+
+.glass-card:hover {
+  background: var(--glass-bg-hover);
+  border-color: var(--glass-border-strong);
+  transform: translateY(-1px);
+}
+
+/* Clean Liquid Glass Button */
+.glass-btn {
+  position: relative;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 7px 13px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--glass-border);
+  background: rgba(255, 255, 255, 0.09);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  transition: transform 0.18s var(--ease-spring), background 0.18s ease, border-color 0.18s ease;
+  white-space: nowrap;
+}
+
+.glass-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: var(--glass-border-strong);
+}
+
+.glass-btn:active {
+  transform: scale(0.96);
+}
+
+.glass-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+  transform: none;
+}
+
+/* Single solid accent primary button */
+.glass-btn--primary {
+  background: var(--accent);
+  border-color: rgba(255, 255, 255, 0.28);
+  color: #ffffff;
+  box-shadow:
+    0 4px 14px rgba(225, 29, 72, 0.32),
+    inset 0 1px 0 rgba(255, 255, 255, 0.32);
+}
+
+.glass-btn--primary:hover {
+  background: var(--accent-bright);
+  border-color: rgba(255, 255, 255, 0.4);
+}
+
+.glass-btn--danger {
+  background: rgba(225, 29, 72, 0.22);
+  border-color: var(--accent-border);
+  color: #fecdd3;
+}
+
+.glass-btn--icon {
+  padding: 0;
+  border-radius: 50%;
+  width: 28px;
+  height: 28px;
+}
+
+.glass-btn--sm {
+  padding: 5px 10px;
+  font-size: 10.5px;
+}
+
+/* Clean Segmented Control with Sliding Glass Pill */
+.glass-segmented {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--glass-border);
+}
+
+.segmented-pill {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  height: calc(100% - 6px);
+  border-radius: var(--radius-pill);
+  pointer-events: none;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  transition: transform 0.26s var(--ease-spring), width 0.22s var(--ease-spring);
+  z-index: 0;
+}
+
+.glass-segmented button {
+  position: relative;
+  z-index: 1;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 4px 9px;
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+  transition: color 0.18s ease;
+}
+
+.glass-segmented button:hover {
+  color: var(--text-primary);
+}
+
+.glass-segmented button.active {
+  color: #ffffff;
+}
+
+/* Clean Input */
+.glass-input {
+  width: 100%;
+  padding: 7px 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--glass-border);
+  background: rgba(0, 0, 0, 0.28);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 11.5px;
+  outline: none;
+  transition: border-color 0.18s ease, background 0.18s ease;
+}
+
+.glass-input::placeholder {
+  color: var(--text-muted);
+}
+
+.glass-input:focus {
+  border-color: var(--accent-border);
+  background: rgba(0, 0, 0, 0.42);
+}
+
+/* Restrained Glass Badges */
+.glass-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: var(--radius-pill);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  border: 1px solid var(--glass-border);
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-secondary);
+}
+
+.glass-badge--hls,
+.glass-badge--warn {
+  color: #fda4af;
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.glass-badge--video,
+.glass-badge--audio,
+.glass-badge--dash {
+  color: #e2e8f0;
+  border-color: var(--glass-border);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+/* Sleek Scrollbar */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.2);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.34);
+}
+
+/* Clean Glass Toast */
+.glass-toast {
+  position: fixed;
+  bottom: 12px;
+  left: 50%;
+  transform: translateX(-50%) translateY(14px);
+  padding: 7px 14px;
+  border-radius: var(--radius-pill);
+  background: rgba(18, 18, 24, 0.88);
+  border: 1px solid var(--glass-border-strong);
+  box-shadow: var(--shadow-glass-sm);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 999;
+  transition: opacity 0.2s ease, transform 0.2s var(--ease-spring);
+}
+
+.glass-toast.show {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}

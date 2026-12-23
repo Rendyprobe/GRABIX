@@ -1,0 +1,645 @@
+import {
+  classifyMedia,
+  hashString,
+  normalizeMediaUrl,
+  getUrlFilename,
+  getUrlDirPrefix
+} from '../lib/media-utils.js';
+import { parseM3u8 } from '../lib/m3u8-parser.js';
+
+const STORAGE_PREFIX = 'tab_media_';
+const HINT_PREFIX = 'tab_hint_';
+const MAX_ITEMS_PER_TAB = 150;
+const MAX_PROBE_BYTES = 512 * 1024;
+const PROBE_TIMEOUT_MS = 5000;
+const REQUEST_HEADER_CACHE = new Map();
+
+// In-memory caches synced with chrome.storage.session
+const tabMediaCache = new Map();
+const tabMetaCache = new Map();
+const tabVideoHintCache = new Map();
+const tabProbedUrls = new Map();       // tabId -> Set<normalizedUrl>
+const tabChildToMaster = new Map();    // tabId -> Map<childUrl, masterItemId>
+const tabSegmentActivity = new Map();  // tabId -> Map<dirPrefix, hitCount>
+const tabHostSegmentHits = new Map();  // tabId -> Map<hostname, hitCount>
+
+function storageKey(tabId) {
+  return `${STORAGE_PREFIX}${tabId}`;
+}
+
+function hintKey(tabId) {
+  return `${HINT_PREFIX}${tabId}`;
+}
+
+function getOrCreateMap(container, tabId) {
+  let m = container.get(tabId);
+  if (!m) {
+    m = new Map();
+    container.set(tabId, m);
+  }
+  return m;
+}
+
+function getOrCreateSet(container, tabId) {
+  let s = container.get(tabId);
+  if (!s) {
+    s = new Set();
+    container.set(tabId, s);
+  }
+  return s;
+}
+
+async function loadTabItems(tabId) {
+  if (tabMediaCache.has(tabId)) {
+    return tabMediaCache.get(tabId);
+  }
+  try {
+    const key = storageKey(tabId);
+    const data = await chrome.storage.session.get(key);
+    const map = new Map();
+    const list = Array.isArray(data[key]) ? data[key] : [];
+    for (const item of list) {
+      if (item && item.id) {
+        map.set(item.id, item);
+      }
+    }
+    tabMediaCache.set(tabId, map);
+    return map;
+  } catch {
+    const map = new Map();
+    tabMediaCache.set(tabId, map);
+    return map;
+  }
+}
+
+async function loadTabHint(tabId) {
+  if (tabVideoHintCache.has(tabId)) {
+    return tabVideoHintCache.get(tabId);
+  }
+  try {
+    const key = hintKey(tabId);
+    const data = await chrome.storage.session.get(key);
+    const hint = data[key] || null;
+    if (hint) tabVideoHintCache.set(tabId, hint);
+    return hint;
+  } catch {
+    return null;
+  }
+}
+
+function computeActiveSegmentHits(tabId, urlStr) {
+  const dirMap = tabSegmentActivity.get(tabId);
+  const hostMap = tabHostSegmentHits.get(tabId);
+  let hits = 0;
+  if (dirMap) {
+    const dir = getUrlDirPrefix(urlStr);
+    if (dir && dirMap.has(dir)) {
+      hits += dirMap.get(dir);
+    } else if (dir) {
+      // Also check parent directory match (master playlist is often one folder above variants)
+      for (const [segDir, count] of dirMap.entries()) {
+        if (segDir.startsWith(dir)) hits += count;
+      }
+    }
+  }
+  if (hits === 0 && hostMap) {
+    try {
+      const host = new URL(urlStr).hostname;
+      hits = Math.floor((hostMap.get(host) || 0) * 0.4);
+    } catch {
+      // ignore
+    }
+  }
+  return hits;
+}
+
+function enrichItemWithRuntimeSignals(tabId, item) {
+  const childMap = tabChildToMaster.get(tabId);
+  const isChildPlaylist = Boolean(
+    item.isChildPlaylist || (childMap && childMap.has(item.url))
+  );
+  const parentMasterId = item.parentMasterId || (childMap ? childMap.get(item.url) : null) || null;
+  const activeSegmentHits = item.kind === 'hls'
+    ? computeActiveSegmentHits(tabId, item.url)
+    : 0;
+  return {
+    ...item,
+    isChildPlaylist,
+    parentMasterId,
+    activeSegmentHits
+  };
+}
+
+async function saveTabItems(tabId, map) {
+  const list = Array.from(map.values())
+    .sort((a, b) => b.timestamp - a.timestamp)
+    .slice(0, MAX_ITEMS_PER_TAB);
+  const key = storageKey(tabId);
+  try {
+    await chrome.storage.session.set({ [key]: list });
+  } catch {
+    // Ignore session storage errors if quota hit
+  }
+  updateBadge(tabId, list);
+}
+
+function updateBadge(tabId, list) {
+  if (tabId < 0) return;
+  const hasHls = list.some((i) => i.kind === 'hls');
+  const visible = list.filter((i) => {
+    if (hasHls && i.kind === 'segment') return false;
+    if (i.isChildPlaylist) return false;
+    return true;
+  });
+  const count = visible.length;
+  chrome.action.setBadgeText({
+    tabId,
+    text: count > 0 ? (count > 99 ? '99+' : String(count)) : ''
+  }).catch(() => {});
+  chrome.action.setBadgeBackgroundColor({
+    tabId,
+    color: hasHls ? '#0EA5E9' : '#6366F1'
+  }).catch(() => {});
+}
+
+function getHeaderValue(headers, name) {
+  if (!Array.isArray(headers)) return '';
+  const target = name.toLowerCase();
+  const found = headers.find((h) => h.name && h.name.toLowerCase() === target);
+  return found ? (found.value || '') : '';
+}
+
+function recordSegmentActivity(tabId, urlStr) {
+  const dir = getUrlDirPrefix(urlStr);
+  if (dir) {
+    const dirMap = getOrCreateMap(tabSegmentActivity, tabId);
+    dirMap.set(dir, (dirMap.get(dir) || 0) + 1);
+  }
+  try {
+    const host = new URL(urlStr).hostname;
+    const hostMap = getOrCreateMap(tabHostSegmentHits, tabId);
+    hostMap.set(host, (hostMap.get(host) || 0) + 1);
+  } catch {
+    // ignore
+  }
+}
+
+/* ================= Dynamic DNR Header Helper ================= */
+
+const DNR_RULE_BASE_ID = 9100;
+
+async function applyHeaderRule(targetHost, referer, origin) {
+  if (!targetHost || (!referer && !origin)) return null;
+  const ruleId = DNR_RULE_BASE_ID + (Math.abs(hashString(targetHost).split('').reduce((a, c) => a * 31 + c.charCodeAt(0), 7)) % 500);
+  const requestHeaders = [];
+  if (referer) {
+    requestHeaders.push({ header: 'Referer', operation: 'set', value: referer });
+  }
+  if (origin) {
+    requestHeaders.push({ header: 'Origin', operation: 'set', value: origin });
+  }
+
+  const rule = {
+    id: ruleId,
+    priority: 1,
+    action: {
+      type: 'modifyHeaders',
+      requestHeaders
+    },
+    condition: {
+      urlFilter: `*://${targetHost}/*`,
+      initiatorDomains: [chrome.runtime.id],
+      resourceTypes: ['xmlhttprequest', 'other', 'media']
+    }
+  };
+
+  try {
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: [ruleId],
+      addRules: [rule]
+    });
+    return ruleId;
+  } catch (err) {
+    console.warn('GRABIX DNR rule failed:', err);
+    return null;
+  }
+}
+
+async function clearHeaderRule(ruleId) {
+  if (!ruleId) return;
+  try {
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: [ruleId]
+    });
+  } catch {
+    // ignore
+  }
+}
+
+/* ================= Background HLS Playlist Prober ================= */
+
+async function fetchTextWithTimeout(url, referer, origin) {
+  let ruleId = null;
+  try {
+    const u = new URL(url);
+    if (referer || origin) {
+      ruleId = await applyHeaderRule(u.hostname, referer, origin);
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+    try {
+      const res = await fetch(url, {
+        signal: controller.signal,
+        credentials: 'include'
+      });
+      if (!res.ok) return null;
+      const text = await res.text();
+      if (!text || text.length > MAX_PROBE_BYTES) return null;
+      return text;
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return null;
+  } finally {
+    if (ruleId) {
+      clearHeaderRule(ruleId);
+    }
+  }
+}
+
+async function probeHlsPlaylist(tabId, itemId, url, referer, origin) {
+  const probedSet = getOrCreateSet(tabProbedUrls, tabId);
+  if (probedSet.has(url)) return;
+  probedSet.add(url);
+
+  const map = await loadTabItems(tabId);
+  const current = map.get(itemId);
+  if (!current) return;
+
+  current.probeState = 'probing';
+  map.set(itemId, current);
+  await saveTabItems(tabId, map);
+
+  const text = await fetchTextWithTimeout(url, referer, origin);
+  if (!text) {
+    const latest = map.get(itemId);
+    if (latest) {
+      latest.probeState = 'failed';
+      map.set(itemId, latest);
+      await saveTabItems(tabId, map);
+    }
+    return;
+  }
+
+  let parsed = null;
+  try {
+    parsed = parseM3u8(text, url);
+  } catch {
+    const latest = map.get(itemId);
+    if (latest) {
+      latest.probeState = 'failed';
+      map.set(itemId, latest);
+      await saveTabItems(tabId, map);
+    }
+    return;
+  }
+
+  const latest = map.get(itemId);
+  if (!latest) return;
+
+  if (parsed.type === 'master') {
+    const childMap = getOrCreateMap(tabChildToMaster, tabId);
+    const childUrls = [];
+    for (const v of parsed.variants || []) {
+      const norm = normalizeMediaUrl(v.url);
+      if (norm) {
+        childUrls.push(norm);
+        childMap.set(norm, itemId);
+      }
+    }
+    for (const a of parsed.audioTracks || []) {
+      const norm = normalizeMediaUrl(a.uri);
+      if (norm) {
+        childUrls.push(norm);
+        childMap.set(norm, itemId);
+      }
+    }
+
+    // Mark any already-captured child playlists in this tab
+    for (const [otherId, other] of map.entries()) {
+      if (otherId !== itemId && childUrls.includes(other.url)) {
+        other.isChildPlaylist = true;
+        other.parentMasterId = itemId;
+        map.set(otherId, other);
+      }
+    }
+
+    const bestVariant = parsed.variants?.[0] || null;
+    latest.hlsRole = 'master';
+    latest.variantCount = (parsed.variants || []).length;
+    latest.maxWidth = bestVariant?.width || 0;
+    latest.maxHeight = bestVariant?.height || 0;
+    latest.maxBandwidth = bestVariant?.bandwidth || 0;
+    latest.childUrls = childUrls;
+    latest.probeState = 'done';
+
+    // Peek the top variant once to learn duration, segment count, and VOD/Live status
+    if (bestVariant?.url) {
+      const childText = await fetchTextWithTimeout(bestVariant.url, referer, origin);
+      if (childText) {
+        try {
+          const childParsed = parseM3u8(childText, bestVariant.url);
+          if (childParsed.type === 'media') {
+            latest.totalDuration = childParsed.totalDuration || 0;
+            latest.segmentCount = childParsed.segments?.length || 0;
+            latest.isLive = Boolean(childParsed.isLive);
+            latest.isFmp4 = Boolean(childParsed.isFmp4);
+            latest.encrypted = Boolean(childParsed.encrypted);
+            latest.unsupportedDrm = Boolean(childParsed.unsupportedDrm);
+          }
+        } catch {
+          // ignore child parse error
+        }
+      }
+    }
+  } else {
+    const childMap = tabChildToMaster.get(tabId);
+    latest.hlsRole = 'media';
+    latest.totalDuration = parsed.totalDuration || 0;
+    latest.segmentCount = parsed.segments?.length || 0;
+    latest.isLive = Boolean(parsed.isLive);
+    latest.isFmp4 = Boolean(parsed.isFmp4);
+    latest.encrypted = Boolean(parsed.encrypted);
+    latest.unsupportedDrm = Boolean(parsed.unsupportedDrm);
+    latest.probeState = 'done';
+    if (childMap && childMap.has(latest.url)) {
+      latest.isChildPlaylist = true;
+      latest.parentMasterId = childMap.get(latest.url);
+    }
+  }
+
+  map.set(itemId, latest);
+  await saveTabItems(tabId, map);
+}
+
+/* ================= Media Recording ================= */
+
+async function recordMedia(tabId, entry) {
+  if (typeof tabId !== 'number' || tabId < 0) return;
+  const normalized = normalizeMediaUrl(entry.url);
+  if (!normalized || !/^https?:\/\//i.test(normalized)) return;
+
+  const id = hashString(`${normalized}`);
+  const map = await loadTabItems(tabId);
+  const existing = map.get(id);
+  const tabMeta = tabMetaCache.get(tabId) || {};
+  const childMap = tabChildToMaster.get(tabId);
+
+  const merged = {
+    id,
+    url: normalized,
+    kind: entry.kind || existing?.kind || 'video',
+    contentType: entry.contentType || existing?.contentType || '',
+    size: Number.isFinite(entry.size) && entry.size > 0 ? entry.size : (existing?.size || 0),
+    filename: entry.filename || existing?.filename || getUrlFilename(normalized),
+    pageTitle: entry.pageTitle || existing?.pageTitle || tabMeta.title || '',
+    pageUrl: entry.pageUrl || existing?.pageUrl || tabMeta.url || '',
+    referer: entry.referer || existing?.referer || tabMeta.url || '',
+    origin: entry.origin || existing?.origin || '',
+    duration: entry.duration || existing?.duration || 0,
+    totalDuration: existing?.totalDuration || 0,
+    segmentCount: existing?.segmentCount || 0,
+    variantCount: existing?.variantCount || 0,
+    hlsRole: existing?.hlsRole || '',
+    probeState: existing?.probeState || '',
+    isChildPlaylist: Boolean(existing?.isChildPlaylist || (childMap && childMap.has(normalized))),
+    parentMasterId: existing?.parentMasterId || (childMap ? childMap.get(normalized) : null) || null,
+    isLive: Boolean(existing?.isLive),
+    isFmp4: Boolean(existing?.isFmp4),
+    encrypted: Boolean(existing?.encrypted),
+    unsupportedDrm: Boolean(existing?.unsupportedDrm),
+    width: entry.width || existing?.width || 0,
+    height: entry.height || existing?.height || 0,
+    maxWidth: existing?.maxWidth || 0,
+    maxHeight: existing?.maxHeight || 0,
+    maxBandwidth: existing?.maxBandwidth || 0,
+    displayArea: Math.max(entry.displayArea || 0, existing?.displayArea || 0),
+    isMainVideo: Boolean(entry.isMainVideo || existing?.isMainVideo),
+    isPlaying: Boolean(entry.isPlaying || existing?.isPlaying),
+    source: entry.source || existing?.source || 'network',
+    timestamp: existing ? existing.timestamp : Date.now()
+  };
+
+  if (existing?.kind === 'hls' || entry.kind === 'hls') {
+    merged.kind = 'hls';
+  } else if (existing?.kind === 'dash' || entry.kind === 'dash') {
+    merged.kind = 'dash';
+  }
+
+  map.set(id, merged);
+  await saveTabItems(tabId, map);
+
+  // Trigger background probe for newly discovered HLS playlists
+  if (merged.kind === 'hls' && !merged.probeState) {
+    probeHlsPlaylist(tabId, id, normalized, merged.referer, merged.origin);
+  }
+}
+
+function clearTabState(tabId) {
+  tabMediaCache.delete(tabId);
+  tabVideoHintCache.delete(tabId);
+  tabProbedUrls.delete(tabId);
+  tabChildToMaster.delete(tabId);
+  tabSegmentActivity.delete(tabId);
+  tabHostSegmentHits.delete(tabId);
+  chrome.storage.session.remove([storageKey(tabId), hintKey(tabId)]).catch(() => {});
+  updateBadge(tabId, []);
+}
+
+// 1. Capture outgoing request headers (Referer / Origin)
+chrome.webRequest.onBeforeSendHeaders.addListener(
+  (details) => {
+    if (details.tabId < 0 || !/^https?:\/\//i.test(details.url)) return;
+    const referer = getHeaderValue(details.requestHeaders, 'referer');
+    const origin = getHeaderValue(details.requestHeaders, 'origin');
+    if (referer || origin) {
+      REQUEST_HEADER_CACHE.set(details.requestId, { referer, origin });
+      if (REQUEST_HEADER_CACHE.size > 600) {
+        const firstKey = REQUEST_HEADER_CACHE.keys().next().value;
+        REQUEST_HEADER_CACHE.delete(firstKey);
+      }
+    }
+  },
+  { urls: ['<all_urls>'] },
+  ['requestHeaders', 'extraHeaders']
+);
+
+// 2. Capture response headers, classify media, and track active segment bursts
+chrome.webRequest.onHeadersReceived.addListener(
+  (details) => {
+    if (details.tabId < 0 || !/^https?:\/\//i.test(details.url)) return;
+    if (details.statusCode >= 400) return;
+
+    const contentType = getHeaderValue(details.responseHeaders, 'content-type');
+    const contentLengthRaw = getHeaderValue(details.responseHeaders, 'content-length');
+    const contentRangeRaw = getHeaderValue(details.responseHeaders, 'content-range');
+    const kind = classifyMedia(details.url, contentType);
+
+    if (!kind) {
+      REQUEST_HEADER_CACHE.delete(details.requestId);
+      return;
+    }
+
+    if (kind === 'segment') {
+      recordSegmentActivity(details.tabId, details.url);
+    }
+
+    let size = parseInt(contentLengthRaw, 10) || 0;
+    if (contentRangeRaw) {
+      const m = /\/(\d+)$/.exec(contentRangeRaw);
+      if (m) {
+        const total = parseInt(m[1], 10);
+        if (total > size) size = total;
+      }
+    }
+
+    const reqHeaders = REQUEST_HEADER_CACHE.get(details.requestId) || {};
+    REQUEST_HEADER_CACHE.delete(details.requestId);
+
+    const initiator = details.initiator || '';
+    recordMedia(details.tabId, {
+      url: details.url,
+      kind,
+      contentType: contentType.split(';')[0].trim(),
+      size,
+      referer: reqHeaders.referer || initiator,
+      origin: reqHeaders.origin || '',
+      source: 'network'
+    });
+  },
+  { urls: ['<all_urls>'] },
+  ['responseHeaders']
+);
+
+chrome.webRequest.onErrorOccurred.addListener(
+  (details) => REQUEST_HEADER_CACHE.delete(details.requestId),
+  { urls: ['<all_urls>'] }
+);
+
+// 3. Track tab metadata & clear on full navigation / close
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (tab?.title || tab?.url) {
+    tabMetaCache.set(tabId, {
+      title: tab.title || '',
+      url: tab.url || ''
+    });
+  }
+  if (changeInfo.status === 'loading' && changeInfo.url) {
+    clearTabState(tabId);
+  }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  tabMetaCache.delete(tabId);
+  clearTabState(tabId);
+});
+
+// 4. Runtime messaging API
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  (async () => {
+    switch (message?.type) {
+      case 'CONTENT_MEDIA_FOUND': {
+        const tabId = sender.tab?.id;
+        if (typeof tabId === 'number') {
+          if (message.mainVideoHint) {
+            tabVideoHintCache.set(tabId, message.mainVideoHint);
+            chrome.storage.session.set({ [hintKey(tabId)]: message.mainVideoHint }).catch(() => {});
+          }
+          if (Array.isArray(message.items)) {
+            for (const item of message.items) {
+              const kind = classifyMedia(item.url, item.contentType || '');
+              if (!kind) continue;
+              await recordMedia(tabId, {
+                url: item.url,
+                kind,
+                pageTitle: message.pageTitle || '',
+                pageUrl: message.pageUrl || '',
+                referer: message.pageUrl || '',
+                duration: item.duration || 0,
+                width: item.width || 0,
+                height: item.height || 0,
+                displayArea: item.displayArea || 0,
+                isMainVideo: Boolean(item.isMainVideo),
+                isPlaying: Boolean(item.isPlaying),
+                source: 'dom'
+              });
+            }
+          }
+        }
+        sendResponse({ ok: true });
+        break;
+      }
+
+      case 'GET_TAB_MEDIA': {
+        const tabId = message.tabId;
+        const map = await loadTabItems(tabId);
+        const videoHint = await loadTabHint(tabId);
+        const list = Array.from(map.values())
+          .map((item) => enrichItemWithRuntimeSignals(tabId, item))
+          .sort((a, b) => b.timestamp - a.timestamp);
+        sendResponse({ ok: true, items: list, videoHint });
+        break;
+      }
+
+      case 'CLEAR_TAB_MEDIA': {
+        clearTabState(message.tabId);
+        sendResponse({ ok: true });
+        break;
+      }
+
+      case 'DOWNLOAD_DIRECT': {
+        const { url, filename } = message;
+        if (!url) {
+          sendResponse({ ok: false, error: 'URL kosong' });
+          return;
+        }
+        const downloadId = await chrome.downloads.download({
+          url,
+          filename: filename || undefined,
+          saveAs: false
+        });
+        sendResponse({ ok: true, downloadId });
+        break;
+      }
+
+      case 'OPEN_HLS_DOWNLOADER': {
+        const payload = message.item;
+        const key = `hls_job_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        await chrome.storage.session.set({ [key]: payload });
+        const url = chrome.runtime.getURL(`ui/downloader.html?job=${encodeURIComponent(key)}`);
+        await chrome.tabs.create({ url });
+        sendResponse({ ok: true, key });
+        break;
+      }
+
+      case 'APPLY_HEADER_RULE': {
+        const ruleId = await applyHeaderRule(message.host, message.referer, message.origin);
+        sendResponse({ ok: true, ruleId });
+        break;
+      }
+
+      case 'CLEAR_HEADER_RULE': {
+        await clearHeaderRule(message.ruleId);
+        sendResponse({ ok: true });
+        break;
+      }
+
+      default:
+        sendResponse({ ok: false, error: 'Unknown message type' });
+    }
+  })().catch((err) => {
+    sendResponse({ ok: false, error: String(err?.message || err) });
+  });
+  return true;
+});
