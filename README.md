@@ -29,6 +29,9 @@ Seluruh proses berjalan **100% lokal di perangkatmu** tanpa server eksternal dan
   - Tampilan ringkas (`348×468`) yang bisa di-scroll mulus dengan latar obsidian space, aksen merah tegas (`#e11d48`), refraksi lensa SVG untuk Chromium, dan *sliding pill* tab filter.
 - **Fallback CLI (`yt-dlp`)**
   - Tombol **CLI** untuk menyalin perintah `yt-dlp` siap pakai lengkap dengan `--referer`.
+- **Unduh YouTube via Helper Lokal**
+  - Panel khusus YouTube memakai `yt-dlp` lokal untuk memilih dan menggabungkan audio/video; hasil disimpan ke `Downloads/GRABIX`.
+  - Helper hanya membuka HTTP di `127.0.0.1`, tidak mengirim URL atau file ke server GRABIX.
 
 ---
 
@@ -44,6 +47,15 @@ Seluruh proses berjalan **100% lokal di perangkatmu** tanpa server eksternal dan
    - Brave: `brave://extensions`
 4. Aktifkan **Developer mode** (Mode Pengembang), lalu klik **Load unpacked** (Muat yang belum dikemas).
 5. Pilih folder hasil ekstraksi yang berisi `manifest.json`, lalu sematkan ikon GRABIX ke toolbar.
+
+#### Aktifkan unduhan YouTube
+
+Unduhan YouTube membutuhkan Python 3 dan helper lokal dari folder `youtube-helper`. Jalankan dari folder extension yang sudah diekstrak:
+
+- Windows: buka PowerShell, jalankan `py -3 -m pip install -r youtube-helper/requirements.txt`, lalu buka `youtube-helper/start-windows.bat`.
+- Linux/macOS: jalankan `python3 -m pip install -r youtube-helper/requirements.txt`, lalu `bash youtube-helper/start-linux-macos.sh`.
+
+Biarkan jendela helper tetap terbuka selama mengunduh. GRABIX menyimpan hasil ke folder `Downloads/GRABIX`. FFmpeg opsional; jika tersedia, helper dapat menggabungkan kualitas video dan audio terpisah.
 
 Rilis GitHub menyediakan ZIP untuk **Load unpacked**. Format `.crx` biasanya dipakai untuk distribusi melalui Chrome Web Store; pemasangan `.crx` langsung dibatasi oleh browser dan membutuhkan paket yang ditandatangani dengan kunci extension.
 
@@ -86,12 +98,15 @@ GRABIX/
 │   ├── media-utils.js         # Klasifikasi media, scoring, sanitasi nama, CLI builder
 │   ├── m3u8-parser.js         # Parser HLS Master & Media Playlist
 │   └── hls-downloader.js      # Engine download paralel, retry, pause/resume, streaming write
+├── youtube-helper/            # Helper Python lokal berbasis yt-dlp
 └── ui/
     ├── liquid-glass.css       # Sistem desain Minimal Space × Liquid Glass
     ├── glass-filters.js       # Filter SVG refraksi Snell's-law & sliding tab pill
     ├── popup.{html,css,js}    # Popup ringkas + Inline HLS Assembler drawer
     └── downloader.{html,css,js} # Halaman tab terpisah HLS Assembler (opsional)
 ```
+
+Folder `youtube-helper/` berisi server lokal kecil yang menjalankan `yt-dlp` untuk halaman YouTube.
 
 ---
 
@@ -100,7 +115,7 @@ GRABIX/
 - **Format output HLS:**
   - Aliran **fMP4 HLS** (`.m4s` + `#EXT-X-MAP`) langsung dirakit sebagai **`.mp4`**.
   - Aliran **MPEG-TS HLS** (`.ts`) dirakit sebagai **`.ts`** (langsung bisa diputar di VLC/MPV dan banyak player modern).
-- **Zero-dependency:** Tidak membutuhkan Node.js/npm untuk dijalankan.
+- **Core zero-dependency:** Extension utama tidak membutuhkan Node.js/npm. Fitur YouTube memakai helper lokal yang membutuhkan Python dan `yt-dlp`.
 - **Pengembangan berikutnya:** Penambahan transmuxer `.ts → .mp4` opsional (`mux.js`) dan dukungan playlist audio terpisah.
 
 ## Batasan & Etika Penggunaan

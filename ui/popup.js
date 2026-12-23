@@ -41,6 +41,9 @@ const filterTabsEl = document.getElementById('filterTabs');
 const refreshBtnEl = document.getElementById('refreshBtn');
 const clearBtnEl = document.getElementById('clearBtn');
 const openCustomHlsBtnEl = document.getElementById('openCustomHlsBtn');
+const youtubePanelEl = document.getElementById('youtubePanel');
+const youtubeStatusEl = document.getElementById('youtubeStatus');
+const youtubeDownloadBtnEl = document.getElementById('youtubeDownloadBtn');
 
 // Drawer view refs
 const hlsDrawerEl = document.getElementById('hlsDrawer');
@@ -153,6 +156,8 @@ function renderBadge(item) {
 }
 
 function render() {
+  const youtubePage = isYouTubePage(activeTab?.url);
+  youtubePanelEl.hidden = !youtubePage;
   const items = getScoredAndFilteredItems();
   mediaCountEl.textContent = `${items.length}`;
 
@@ -215,6 +220,58 @@ function render() {
     `;
   }).join('');
 }
+
+function isYouTubePage(url) {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be';
+  } catch {
+    return false;
+  }
+}
+
+async function startYouTubeDownload() {
+  const url = activeTab?.url || '';
+  if (!isYouTubePage(url)) return;
+
+  youtubeDownloadBtnEl.disabled = true;
+  youtubeStatusEl.textContent = 'Menghubungkan ke helper lokal…';
+  try {
+    const response = await fetch('http://127.0.0.1:47813/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url })
+    });
+    const result = await response.json();
+    if (!response.ok || !result.ok) throw new Error(result.error || 'Permintaan unduh gagal.');
+
+    let job;
+    do {
+      const statusResponse = await fetch(`http://127.0.0.1:47813/job?id=${encodeURIComponent(result.id)}`);
+      job = await statusResponse.json();
+      if (!statusResponse.ok || !job.ok) throw new Error(job.error || 'Status unduhan tidak tersedia.');
+      if (job.state === 'done') {
+        youtubeStatusEl.textContent = `Tersimpan di Downloads/GRABIX: ${job.filename}`;
+        return;
+      }
+      if (job.state === 'error') throw new Error(job.error || 'Unduhan gagal.');
+      const progress = job.percent ? ` ${job.percent}` : '';
+      const speed = job.speed ? ` • ${job.speed}` : '';
+      youtubeStatusEl.textContent = `${job.state === 'queued' ? 'Menunggu' : 'Mengunduh'}${progress}${speed}`;
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    } while (true);
+  } catch (error) {
+    if (error instanceof TypeError) {
+      youtubeStatusEl.textContent = 'Helper belum berjalan. Jalankan youtube-helper/start-windows.bat atau start-linux-macos.sh.';
+    } else {
+      youtubeStatusEl.textContent = error.message || 'Unduhan gagal.';
+    }
+  } finally {
+    youtubeDownloadBtnEl.disabled = false;
+  }
+}
+
+youtubeDownloadBtnEl.addEventListener('click', startYouTubeDownload);
 
 async function loadMedia() {
   if (!activeTab?.id) return;

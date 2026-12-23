@@ -131,6 +131,39 @@ html, body {
   flex-shrink: 0;
 }
 
+.youtube-panel {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  flex-shrink: 0;
+}
+
+.youtube-panel[hidden] {
+  display: none;
+}
+
+.youtube-panel-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.youtube-panel-copy strong {
+  font-size: 10px;
+  color: var(--text-primary);
+}
+
+.youtube-panel-copy span {
+  max-width: 220px;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 9px;
+  text-overflow: ellipsis;
+}
+
 .compact-input {
   padding: 6px 10px;
   font-size: 11px;
