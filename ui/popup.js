@@ -235,8 +235,9 @@ async function startYouTubeDownload() {
   if (!isYouTubePage(url)) return;
 
   youtubeDownloadBtnEl.disabled = true;
-  youtubeStatusEl.textContent = 'Menghubungkan ke helper lokal…';
+  youtubeStatusEl.textContent = 'Menyalakan helper YouTube…';
   try {
+    await startYouTubeHelper();
     const response = await fetch('http://127.0.0.1:47813/download', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -262,13 +263,48 @@ async function startYouTubeDownload() {
     } while (true);
   } catch (error) {
     if (error instanceof TypeError) {
-      youtubeStatusEl.textContent = 'Helper belum berjalan. Jalankan youtube-helper/start-windows.bat atau start-linux-macos.sh.';
+      youtubeStatusEl.textContent = 'Helper belum terpasang. Jalankan skrip setup di folder youtube-helper satu kali; HLS tidak memerlukan helper.';
     } else {
       youtubeStatusEl.textContent = error.message || 'Unduhan gagal.';
     }
   } finally {
     youtubeDownloadBtnEl.disabled = false;
   }
+}
+
+function startYouTubeHelper() {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timeoutId;
+    let port;
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutId);
+      try { port?.disconnect(); } catch { /* Port may already be closed. */ }
+      if (error) reject(error);
+      else resolve();
+    };
+
+    try {
+      port = chrome.runtime.connectNative('com.grabix.youtube_helper');
+      timeoutId = setTimeout(() => finish(new Error('Helper lokal terlalu lama untuk menyala. Coba klik Unduh lagi.')), 8000);
+      port.onMessage.addListener((message) => {
+        if (message?.ok) finish();
+        else finish(new Error(message?.error || 'Helper YouTube gagal dinyalakan.'));
+      });
+      port.onDisconnect.addListener(() => {
+        if (!settled) {
+          const reason = chrome.runtime.lastError?.message;
+          const setupHint = 'Helper belum terpasang. Jalankan skrip setup di folder youtube-helper satu kali.';
+          finish(new Error(reason ? `${setupHint} (${reason})` : setupHint));
+        }
+      });
+      port.postMessage({ action: 'start' });
+    } catch (error) {
+      finish(new Error(error.message || 'Helper belum terpasang. Jalankan skrip setup di folder youtube-helper satu kali.'));
+    }
+  });
 }
 
 youtubeDownloadBtnEl.addEventListener('click', startYouTubeDownload);

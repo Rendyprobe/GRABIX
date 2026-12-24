@@ -1,1 +1,2 @@
-yt-dlp[default]>=2025.1.15
+yt-dlp[default]>=2025.11.12
+deno>=2.2

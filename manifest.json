@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAl4iu6Y+oLiT5B24x4AHCp1l0wry/9vlL2Y7mLA4KY3zEMPEP8HSrWPUyI3azEYHQiRMFJpyGA5n63I6bykeEuf8v/Nu/W+HHjGd2tn5QUZPk6N9TOjs2Uk5pp1HwS2+ldDcYDrCBrSPBXxsPqSg0F5HVS0KP46WWjZHVRu9K+B6+8zNalgco1jBiRgjA/8jMDbDSqwFBIFnfCBL6lCbwjfOl271kUEMiHVUTsljV+cnfT7EOwvLX2kuC0sA6Uh4pQWSCEqOd+qIdsEBB783doeXwuU+DoPmlgLl4tQQq9km1Sra0dqSqOlDVt4jClUJCTlgMkZnS0ZJE6FoYT7d25QIDAQAB",
   "name": "GRABIX — Liquid Glass Media Downloader",
-  "version": "0.2.0",
-  "description": "Detect and download web media and HLS streams, with local YouTube downloads through an optional helper.",
+  "version": "0.3.0",
+  "description": "HLS downloader for web media, with optional YouTube downloads through a local helper.",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
@@ -29,11 +29,11 @@
     "storage",
     "tabs",
     "activeTab",
-    "scripting"
+    "scripting",
+    "nativeMessaging"
   ],
   "host_permissions": [
-    "<all_urls>",
-    "http://127.0.0.1:47813/*"
+    "<all_urls>"
   ],
   "content_scripts": [
     {
