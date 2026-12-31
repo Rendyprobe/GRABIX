@@ -34,6 +34,14 @@
       </div>
 
       <div class="header-actions">
+        <button id="openQueueBtn" class="glass-btn glass-btn--icon queue-icon-btn" title="Antrean Unduhan">
+          <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3v12" />
+            <path d="m7 11 5 5 5-5" />
+            <path d="M5 20h14" />
+          </svg>
+          <span id="queueBadge" class="queue-badge" hidden>0</span>
+        </button>
         <button id="refreshBtn" class="glass-btn glass-btn--icon" title="Muat ulang daftar">
           <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
             <path d="M21 12a9 9 0 1 1-2.64-6.36" />
@@ -83,6 +91,11 @@
 
     <section id="mediaList" class="media-list" aria-live="polite"></section>
 
+    <button id="activeJobBar" type="button" class="active-job-bar glass-card" hidden>
+      <span id="activeJobText">1 unduhan berjalan</span>
+      <span class="active-job-cta">Lihat →</span>
+    </button>
+
     <footer class="popup-footer">
       <button id="openCustomHlsBtn" class="glass-btn glass-btn--sm">
         + Tempel M3U8
@@ -91,7 +104,7 @@
     </footer>
   </main>
 
-  <!-- VIEW 2: Inline Floating HLS Assembler Drawer (no new tab) -->
+  <!-- VIEW 2: Inline Floating HLS Assembler Drawer -->
   <section id="hlsDrawer" class="popup-shell hls-drawer" aria-hidden="true">
     <header class="popup-header glass-surface">
       <div class="drawer-head-left">
@@ -102,7 +115,7 @@
         </button>
         <div class="brand-text">
           <div class="brand-title">HLS Assembler</div>
-          <div class="brand-sub" id="drawerSub">Urai & rakit aliran .m3u8</div>
+          <div class="brand-sub" id="drawerSub">Urai & unduh ke MP4 di latar belakang</div>
         </div>
       </div>
 
@@ -160,31 +173,46 @@
           <div id="streamBadges" class="badge-row"></div>
         </div>
 
-        <div class="progress-wrap">
-          <div class="progress-meta">
-            <span id="progressStatus">Siap mengunduh</span>
-            <span id="progressPercent">0%</span>
-          </div>
-          <div class="progress-track">
-            <div id="progressBar" class="progress-fill" style="width: 0%"></div>
-          </div>
-          <div class="progress-sub" id="progressDetails">0 B • 0 KB/s • ETA —</div>
-        </div>
-
         <div class="action-bar">
-          <button id="startStreamBtn" class="glass-btn glass-btn--primary glass-btn--sm">Simpan ke Disk</button>
-          <button id="startBlobBtn" class="glass-btn glass-btn--sm">Blob</button>
-          <button id="pauseBtn" class="glass-btn glass-btn--sm" hidden>Jeda</button>
-          <button id="cancelBtn" class="glass-btn glass-btn--danger glass-btn--sm" hidden>Batal</button>
+          <button id="startBgDownloadBtn" class="glass-btn glass-btn--primary glass-btn--sm">
+            Mulai Unduh (.mp4)
+          </button>
         </div>
 
-        <div id="segmentMap" class="segment-map" title="Peta progres segmen"></div>
+        <p class="drawer-tip left-align">
+          Proses berjalan di latar belakang (bebas tutup popup & pindah tab). File manager baru muncul setelah kamu klik <strong>Simpan</strong> di tab <strong>Unduhan</strong>.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <!-- VIEW 3: Background Downloads Queue View -->
+  <section id="queueView" class="popup-shell queue-view" aria-hidden="true">
+    <header class="popup-header glass-surface">
+      <div class="drawer-head-left">
+        <button id="queueBackBtn" class="glass-btn glass-btn--icon" title="Kembali ke daftar">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m15 18-6-6 6-6" />
+          </svg>
+        </button>
+        <div class="brand-text">
+          <div class="brand-title">UNDUHAN</div>
+          <div class="brand-sub" id="queueSub">Antrean latar belakang</div>
+        </div>
       </div>
 
-      <p class="drawer-tip">
-        Tips: Biarkan popup terbuka selama mengunduh, atau klik ikon ↗ di pojok kanan atas untuk lanjut di tab.
-      </p>
-    </div>
+      <div class="header-actions">
+        <button id="clearFinishedBtn" class="glass-btn glass-btn--sm" title="Hapus yang selesai/gagal">
+          Bersihkan
+        </button>
+      </div>
+    </header>
+
+    <section id="queueList" class="media-list" aria-live="polite"></section>
+
+    <footer class="popup-footer">
+      <span class="footer-note">Otomatis MP4 • Bebas pindah tab</span>
+    </footer>
   </section>
 
   <div id="toast" class="glass-toast"></div>

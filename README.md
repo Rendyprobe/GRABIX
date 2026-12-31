@@ -14,12 +14,14 @@
 - **Prioritas Video Utama**
   - Menghitung skor relevansi dari durasi, resolusi, jumlah segmen, aktivitas burst segmen (`.ts`/`.m4s`), serta korelasi elemen `<video>` (termasuk player `blob:` / MediaSource).
   - Toggle **Utama** aktif secara default sehingga video utama halaman langsung tampil di urutan teratas.
-- **Inline HLS Stream Assembler (Tanpa Buka Tab Baru)**
+- **Inline HLS Stream Assembler + Antrean Latar Belakang**
   - Klik **Urai & Unduh** langsung membuka panel **HLS Assembler** di dalam popup yang sama (dengan tombol **`↗`** opsional jika ingin lanjut di tab terpisah).
-  - Pilih kualitas varian, atur nama file & konkurensi (`2–10 thread`), pantau **peta segmen visual**, kecepatan, dan ETA secara real-time.
-  - Mendukung **Jeda / Lanjutkan / Batalkan** serta *retry* otomatis jika segmen gagal.
-- **Streaming Write ke Disk (Hemat RAM)**
-  - Menggunakan **File System Access API** (`showSaveFilePicker`) untuk menulis hasil rakitan langsung ke disk sedikit demi sedikit, lengkap dengan fallback **Blob**.
+  - Pilih kualitas varian, atur nama file & konkurensi (`2–10 thread`), lalu klik **Mulai Unduh (.mp4)**.
+  - Unduhan berjalan di **Offscreen Document** (`chrome.offscreen`) + **OPFS** sehingga tetap aktif walaupun popup ditutup atau kamu pindah tab/video lain.
+  - Pantau progres, kecepatan, ETA, **Jeda / Lanjutkan / Batalkan** di tab **Unduhan** dalam popup.
+- **Transmux Otomatis ke MP4 (`mux.js`) & Simpan Manual**
+  - Aliran **MPEG-TS (`.ts`)** otomatis di-transmux ke kontainer **`.mp4`** valid tanpa *re-encoding* (dengan cadangan `.ts` jika stream tidak kompatibel).
+  - File manager tidak muncul otomatis saat selesai; klik tombol **Simpan (.mp4)** di tab **Unduhan** ketika kamu siap menyimpan.
 - **Preservasi Header Anti-403**
   - Otomatis meneruskan header `Referer` dan `Origin` via `declarativeNetRequest` saat mengambil playlist dan segmen HLS.
 - **Dukungan Enkripsi HLS Standar (Non-DRM)**
@@ -92,7 +94,12 @@ GRABIX/
 ├── lib/
 │   ├── media-utils.js         # Klasifikasi media, scoring, sanitasi nama, CLI builder
 │   ├── m3u8-parser.js         # Parser HLS Master & Media Playlist
-│   └── hls-downloader.js      # Engine download paralel, retry, pause/resume, streaming write
+│   ├── hls-downloader.js      # Engine download paralel, retry, transmux mux.js, OPFS/disk write
+│   └── vendor/
+│       └── mux.min.js         # Transmuxer lokal TS → MP4 (Brightcove mux.js v7.0.3)
+├── offscreen/
+│   ├── offscreen.html         # Dokumen offscreen MV3 untuk unduhan latar belakang
+│   └── offscreen.js           # Antrean unduhan background + penyimpanan OPFS
 ├── youtube-helper/            # Helper yt-dlp kecil + pemasang Native Messaging
 │   ├── server.py
 │   ├── setup-windows.bat
@@ -113,9 +120,9 @@ GRABIX/
 
 - **Format output HLS:**
   - Aliran **fMP4 HLS** (`.m4s` + `#EXT-X-MAP`) langsung dirakit sebagai **`.mp4`**.
-  - Aliran **MPEG-TS HLS** (`.ts`) dirakit sebagai **`.ts`** (langsung bisa diputar di VLC/MPV dan banyak player modern).
-- **Paket tetap kecil:** Tidak membutuhkan Node.js/npm. ZIP hanya memuat skrip helper kecil. Skrip setup memasang `yt-dlp` dan runtime Deno di folder data pengguna, sehingga ZIP tetap ringan.
-- **Pengembangan berikutnya:** Penambahan transmuxer `.ts → .mp4` opsional (`mux.js`) dan dukungan playlist audio terpisah.
+  - Aliran **MPEG-TS HLS** (`.ts`) otomatis di-transmux ke **`.mp4`** menggunakan `mux.js` bawaan di `lib/vendor/mux.min.js` (dengan cadangan `.ts` jika suatu stream gagal di-transmux).
+- **Paket tetap kecil:** Tidak membutuhkan Node.js/npm. ZIP hanya memuat skrip helper kecil dan `mux.min.js` (~113 KB). Skrip setup memasang `yt-dlp` dan runtime Deno di folder data pengguna, sehingga ZIP tetap ringan.
+- **Pengembangan berikutnya:** Dukungan penggabungan track audio terpisah (multi-track HLS) dan dukungan MPEG-DASH (`.mpd`).
 
 ## Batasan & Etika Penggunaan
 

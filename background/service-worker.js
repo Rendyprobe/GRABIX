@@ -545,10 +545,257 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   clearTabState(tabId);
 });
 
-// 4. Runtime messaging API
+// 4. Offscreen background download document manager
+const BG_JOBS_KEY = 'grabix_bg_jobs';
+const PENDING_SAVES_KEY = 'grabix_pending_saves';
+const OFFSCREEN_URL = 'offscreen/offscreen.html';
+let creatingOffscreen = null;
+let bgJobsCache = [];
+// Map<downloadId, { jobId, filename, expectedSize }>
+const pendingSaves = new Map();
+
+async function savePendingSaves() {
+  try {
+    const obj = Object.fromEntries(pendingSaves.entries());
+    await chrome.storage.session.set({ [PENDING_SAVES_KEY]: obj });
+  } catch {
+    // ignore
+  }
+}
+
+async function getPendingSave(downloadId) {
+  if (pendingSaves.has(downloadId)) return pendingSaves.get(downloadId);
+  try {
+    const data = await chrome.storage.session.get(PENDING_SAVES_KEY);
+    const saved = data[PENDING_SAVES_KEY] || {};
+    if (saved[downloadId]) {
+      pendingSaves.set(downloadId, saved[downloadId]);
+      return saved[downloadId];
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+// Verify every Chrome download initiated from an OPFS job truly saved non-empty bytes
+chrome.downloads.onChanged.addListener(async (delta) => {
+  if (!delta?.state?.current) return;
+  const state = delta.state.current;
+  if (state !== 'complete' && state !== 'interrupted') return;
+
+  const info = await getPendingSave(delta.id);
+  if (!info) return;
+
+  pendingSaves.delete(delta.id);
+  await savePendingSaves();
+
+  let success = false;
+  let errorMsg = '';
+
+  if (state === 'complete') {
+    const [dlItem] = await chrome.downloads.search({ id: delta.id }).catch(() => []);
+    const actualSize = dlItem ? (dlItem.fileSize >= 0 ? dlItem.fileSize : dlItem.bytesReceived || 0) : 0;
+    const exists = dlItem ? dlItem.exists !== false : false;
+    if (exists && actualSize > 0) {
+      success = true;
+    } else {
+      errorMsg = 'File tersimpan kosong (0 byte). Coba klik Simpan lagi.';
+    }
+  } else {
+    errorMsg = delta.error?.current
+      ? `Unduhan dibatalkan/gagal (${delta.error.current}).`
+      : 'Penyimpanan dibatalkan atau terputus.';
+  }
+
+  const exists = await hasOffscreenDocument();
+  if (exists) {
+    await chrome.runtime.sendMessage({
+      target: 'offscreen',
+      type: 'BG_FINISH_SAVE',
+      jobId: info.jobId,
+      success,
+      error: errorMsg
+    }).catch(() => {});
+  } else if (success) {
+    bgJobsCache = bgJobsCache.filter((j) => j.id !== info.jobId);
+    chrome.storage.session.set({ [BG_JOBS_KEY]: bgJobsCache }).catch(() => {});
+    chrome.runtime.sendMessage({ type: 'BG_JOBS_UPDATED', jobs: bgJobsCache }).catch(() => {});
+  }
+
+  // Notify open popup if any
+  chrome.runtime.sendMessage({
+    type: 'BG_SAVE_RESULT',
+    jobId: info.jobId,
+    filename: info.filename,
+    success,
+    error: errorMsg
+  }).catch(() => {});
+});
+
+async function hasOffscreenDocument() {
+  if (typeof chrome.runtime.getContexts === 'function') {
+    const contexts = await chrome.runtime.getContexts({
+      contextTypes: ['OFFSCREEN_DOCUMENT'],
+      documentUrls: [chrome.runtime.getURL(OFFSCREEN_URL)]
+    });
+    return contexts.length > 0;
+  }
+  return false;
+}
+
+async function ensureOffscreenDocument() {
+  if (await hasOffscreenDocument()) return;
+  if (creatingOffscreen) {
+    await creatingOffscreen;
+    return;
+  }
+  creatingOffscreen = chrome.offscreen.createDocument({
+    url: OFFSCREEN_URL,
+    reasons: ['BLOBS'],
+    justification: 'Download and transmux HLS video streams to MP4 in the background.'
+  }).catch((err) => {
+    // Ignore if already created concurrently
+    if (!String(err?.message || '').includes('single offscreen')) {
+      throw err;
+    }
+  }).finally(() => {
+    creatingOffscreen = null;
+  });
+  await creatingOffscreen;
+  const saved = await loadSavedBgJobs();
+  if (saved.some((j) => j.state === 'ready' && j.opfsName)) {
+    chrome.runtime.sendMessage({
+      target: 'offscreen',
+      type: 'BG_HYDRATE_JOBS',
+      jobs: saved
+    }).catch(() => {});
+  }
+}
+
+async function loadSavedBgJobs() {
+  if (bgJobsCache.length > 0) return bgJobsCache;
+  try {
+    const data = await chrome.storage.session.get(BG_JOBS_KEY);
+    if (Array.isArray(data[BG_JOBS_KEY])) {
+      bgJobsCache = data[BG_JOBS_KEY];
+    }
+  } catch {
+    // ignore
+  }
+  return bgJobsCache;
+}
+
+// 5. Runtime messaging API
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  // Ignore messages explicitly targeted at the offscreen document
+  if (message?.target === 'offscreen') return false;
+
   (async () => {
     switch (message?.type) {
+      case 'BG_JOBS_UPDATED': {
+        if (Array.isArray(message.jobs)) {
+          bgJobsCache = message.jobs;
+          chrome.storage.session.set({ [BG_JOBS_KEY]: bgJobsCache }).catch(() => {});
+        }
+        sendResponse({ ok: true });
+        break;
+      }
+
+      case 'BG_START_HLS_JOB': {
+        await ensureOffscreenDocument();
+        const res = await chrome.runtime.sendMessage({
+          target: 'offscreen',
+          type: 'BG_START_HLS_JOB',
+          job: message.job
+        });
+        sendResponse(res || { ok: true });
+        break;
+      }
+
+      case 'BG_GET_JOBS': {
+        const exists = await hasOffscreenDocument();
+        if (exists) {
+          const res = await chrome.runtime.sendMessage({
+            target: 'offscreen',
+            type: 'BG_GET_JOBS'
+          }).catch(() => null);
+          if (res?.ok && (res.jobs?.length > 0 || bgJobsCache.length === 0)) {
+            bgJobsCache = res.jobs || [];
+            sendResponse(res);
+            break;
+          }
+        }
+        const saved = await loadSavedBgJobs();
+        sendResponse({ ok: true, jobs: saved });
+        break;
+      }
+
+      case 'BG_SAVE_JOB': {
+        await ensureOffscreenDocument();
+        const prep = await chrome.runtime.sendMessage({
+          target: 'offscreen',
+          type: 'BG_PREPARE_SAVE_URL',
+          jobId: message.jobId
+        });
+        if (!prep?.ok || !prep.blobUrl) {
+          sendResponse({ ok: false, error: prep?.error || 'Gagal menyiapkan file.' });
+          break;
+        }
+        try {
+          const safeFilename = (prep.filename || 'grabix-video.mp4').replace(/^[\\/]+/, '');
+          const downloadId = await chrome.downloads.download({
+            url: prep.blobUrl,
+            filename: safeFilename,
+            conflictAction: 'uniquify',
+            saveAs: false
+          });
+          pendingSaves.set(downloadId, {
+            jobId: message.jobId,
+            filename: safeFilename,
+            expectedSize: prep.expectedSize || 0
+          });
+          await savePendingSaves();
+          sendResponse({ ok: true, downloadId, filename: safeFilename });
+        } catch (err) {
+          await chrome.runtime.sendMessage({
+            target: 'offscreen',
+            type: 'BG_FINISH_SAVE',
+            jobId: message.jobId,
+            success: false,
+            error: String(err?.message || err)
+          }).catch(() => {});
+          sendResponse({ ok: false, error: String(err?.message || err) });
+        }
+        break;
+      }
+
+      case 'BG_PAUSE_JOB':
+      case 'BG_RESUME_JOB':
+      case 'BG_CANCEL_JOB':
+      case 'BG_REMOVE_JOB':
+      case 'BG_CLEAR_FINISHED': {
+        const exists = await hasOffscreenDocument();
+        if (exists) {
+          const res = await chrome.runtime.sendMessage({
+            target: 'offscreen',
+            type: message.type,
+            jobId: message.jobId
+          }).catch(() => null);
+          sendResponse(res || { ok: true });
+        } else {
+          if (message.type === 'BG_REMOVE_JOB') {
+            bgJobsCache = bgJobsCache.filter((j) => j.id !== message.jobId);
+            chrome.storage.session.set({ [BG_JOBS_KEY]: bgJobsCache }).catch(() => {});
+          } else if (message.type === 'BG_CLEAR_FINISHED') {
+            bgJobsCache = bgJobsCache.filter((j) => !['ready', 'error', 'cancelled'].includes(j.state));
+            chrome.storage.session.set({ [BG_JOBS_KEY]: bgJobsCache }).catch(() => {});
+          }
+          sendResponse({ ok: true });
+        }
+        break;
+      }
+
       case 'CONTENT_MEDIA_FOUND': {
         const tabId = sender.tab?.id;
         if (typeof tabId === 'number') {

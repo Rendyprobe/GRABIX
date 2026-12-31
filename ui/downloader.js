@@ -259,9 +259,11 @@ function setRunningUi(running) {
 async function startDownload(useDiskStream) {
   if (!currentPlaylist || currentPlaylist.unsupportedDrm) return;
 
-  const ext = currentPlaylist.isFmp4 ? '.mp4' : '.ts';
-  const baseName = sanitizeFilename(filenameInput.value || currentJob?.pageTitle || 'grabix-video');
-  const fullFilename = baseName.toLowerCase().endsWith(ext) ? baseName : `${baseName}${ext}`;
+  const canTransmux = !currentPlaylist.isFmp4 && typeof globalThis.muxjs?.mp4?.Transmuxer === 'function';
+  const ext = (currentPlaylist.isFmp4 || canTransmux) ? '.mp4' : '.ts';
+  const baseName = sanitizeFilename(filenameInput.value || currentJob?.pageTitle || 'grabix-video')
+    .replace(/\.(mp4|ts)$/i, '');
+  const fullFilename = `${baseName}${ext}`;
 
   let writable = null;
   if (useDiskStream) {
@@ -272,9 +274,9 @@ async function startDownload(useDiskStream) {
         const handle = await window.showSaveFilePicker({
           suggestedName: fullFilename,
           types: [{
-            description: currentPlaylist.isFmp4 ? 'MP4 Video' : 'MPEG-TS Video',
+            description: ext === '.mp4' ? 'MP4 Video' : 'MPEG-TS Video',
             accept: {
-              [currentPlaylist.isFmp4 ? 'video/mp4' : 'video/mp2t']: [ext]
+              [ext === '.mp4' ? 'video/mp4' : 'video/mp2t']: [ext]
             }
           }]
         });
@@ -292,6 +294,7 @@ async function startDownload(useDiskStream) {
 
   const engine = new HlsDownloadEngine(currentPlaylist, {
     concurrency: parseInt(concurrencySelect.value, 10) || 6,
+    transmuxToMp4: true,
     onStatus: (text) => {
       progressStatus.textContent = text;
     },
@@ -309,9 +312,35 @@ async function startDownload(useDiskStream) {
 
   activeEngine = engine;
   try {
-    const result = await engine.start({ writable, filename: fullFilename });
+    const result = await engine.start({ writable, filename: fullFilename, autoDownload: false });
     if (result?.cancelled) {
       showBanner('Unduhan dibatalkan.', 'warn');
+    } else if (result?.blob) {
+      const outExt = result.ext || ext;
+      const outName = `${baseName}${outExt}`;
+      const existingSave = document.getElementById('manualSaveBlobBtn');
+      if (existingSave) existingSave.remove();
+      const saveBtn = document.createElement('button');
+      saveBtn.id = 'manualSaveBlobBtn';
+      saveBtn.className = 'glass-btn glass-btn--primary';
+      saveBtn.textContent = `Simpan ${outExt} (${formatBytes(result.bytes)})`;
+      saveBtn.addEventListener('click', () => {
+        const blobUrl = URL.createObjectURL(result.blob);
+        const a = document.createElement('a');
+        a.href = blobUrl;
+        a.download = outName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+        showToast('Menyimpan file…');
+      });
+      startBlobBtn.parentElement.prepend(saveBtn);
+      showBanner(
+        `Selesai! ${result.completed}/${result.total} segmen dirakit (${formatBytes(result.bytes)}). Klik tombol Simpan untuk mengunduh ke file.`,
+        result.failed ? 'warn' : 'ok'
+      );
+      showToast('Siap disimpan!');
     } else {
       showBanner(
         `Selesai! ${result.completed}/${result.total} segmen dirakit (${formatBytes(result.bytes)})${result.failed ? ` — ${result.failed} segmen gagal.` : '.'}`,

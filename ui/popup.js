@@ -10,7 +10,6 @@ import {
   isLikelyPreviewUrl
 } from '../lib/media-utils.js';
 import { parseM3u8 } from '../lib/m3u8-parser.js';
-import { HlsDownloadEngine } from '../lib/hls-downloader.js';
 import { injectLiquidGlassFilters } from './glass-filters.js';
 
 injectLiquidGlassFilters();
@@ -27,8 +26,9 @@ let probeRefreshTimer = null;
 let currentJob = null;
 let currentPlaylist = null;
 let activeRuleIds = [];
-let activeEngine = null;
-let segCells = [];
+
+// Background queue state
+let bgJobs = [];
 
 // List view refs
 const listViewEl = document.getElementById('listView');
@@ -38,6 +38,10 @@ const mediaCountEl = document.getElementById('mediaCount');
 const searchInputEl = document.getElementById('searchInput');
 const mainOnlyToggleEl = document.getElementById('mainOnlyToggle');
 const filterTabsEl = document.getElementById('filterTabs');
+const openQueueBtnEl = document.getElementById('openQueueBtn');
+const queueBadgeEl = document.getElementById('queueBadge');
+const activeJobBarEl = document.getElementById('activeJobBar');
+const activeJobTextEl = document.getElementById('activeJobText');
 const refreshBtnEl = document.getElementById('refreshBtn');
 const clearBtnEl = document.getElementById('clearBtn');
 const openCustomHlsBtnEl = document.getElementById('openCustomHlsBtn');
@@ -63,15 +67,15 @@ const variantList = document.getElementById('variantList');
 const streamSection = document.getElementById('streamSection');
 const streamMetaLine = document.getElementById('streamMetaLine');
 const streamBadges = document.getElementById('streamBadges');
-const progressStatus = document.getElementById('progressStatus');
-const progressPercent = document.getElementById('progressPercent');
-const progressBar = document.getElementById('progressBar');
-const progressDetails = document.getElementById('progressDetails');
-const startStreamBtn = document.getElementById('startStreamBtn');
-const startBlobBtn = document.getElementById('startBlobBtn');
-const pauseBtn = document.getElementById('pauseBtn');
-const cancelBtn = document.getElementById('cancelBtn');
-const segmentMap = document.getElementById('segmentMap');
+const startBgDownloadBtn = document.getElementById('startBgDownloadBtn');
+
+// Queue view refs
+const queueViewEl = document.getElementById('queueView');
+const queueBackBtnEl = document.getElementById('queueBackBtn');
+const queueSubEl = document.getElementById('queueSub');
+const queueListEl = document.getElementById('queueList');
+const clearFinishedBtnEl = document.getElementById('clearFinishedBtn');
+
 const toastEl = document.getElementById('toast');
 
 let toastTimer = null;
@@ -91,10 +95,21 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
+/* ================= View Navigation ================= */
+
+function showView(name) {
+  listViewEl.classList.toggle('hidden-left', name !== 'list');
+  hlsDrawerEl.classList.toggle('open', name === 'hls');
+  hlsDrawerEl.setAttribute('aria-hidden', name === 'hls' ? 'false' : 'true');
+  queueViewEl.classList.toggle('open', name === 'queue');
+  queueViewEl.setAttribute('aria-hidden', name === 'queue' ? 'false' : 'true');
+}
+
+/* ================= Sniffed Media List ================= */
+
 function getScoredAndFilteredItems() {
   const hasHls = allItems.some((i) => i.kind === 'hls');
 
-  // Attach ground-truth-aware heuristic score to each item
   const scored = allItems
     .filter((item) => !(hasHls && item.kind === 'segment'))
     .map((item) => ({ ...item, _score: computeMainScore(item, videoHint) }))
@@ -103,7 +118,6 @@ function getScoredAndFilteredItems() {
       return b.timestamp - a.timestamp;
     });
 
-  // Identify the top main candidate
   const topScore = scored[0]?._score ?? 0;
   const topId = scored[0] && topScore >= 20 ? scored[0].id : null;
 
@@ -111,13 +125,10 @@ function getScoredAndFilteredItems() {
     if (currentFilter !== 'all' && item.kind !== currentFilter) return false;
 
     if (mainOnly) {
-      // Always hide child variant playlists already grouped under a master head
       if (item.isChildPlaylist) return false;
-      // Filter out obvious previews/ads
       if (isLikelyPreviewUrl(item.url)) return false;
 
       if (item.kind === 'hls') {
-        // Hide short non-live HLS ads/previews (< 15s or <= 3 segments)
         if (!item.isLive && item.totalDuration > 0 && item.totalDuration < 15) return false;
         if (!item.isLive && item.segmentCount > 0 && item.segmentCount <= 3) return false;
       } else if (item.kind !== 'dash') {
@@ -126,7 +137,6 @@ function getScoredAndFilteredItems() {
         if (item.width > 0 && item.height > 0 && item.width * item.height < 280 * 180) return false;
       }
 
-      // If we have a strong HLS Master Head or main video, suppress much weaker items
       if (topScore >= 120 && item.id !== topId && item._score < topScore - 90) {
         return false;
       }
@@ -221,6 +231,8 @@ function render() {
   }).join('');
 }
 
+/* ================= Optional Local YouTube Helper ================= */
+
 function isYouTubePage(url) {
   try {
     const host = new URL(url).hostname.toLowerCase();
@@ -281,7 +293,7 @@ function startYouTubeHelper() {
       if (settled) return;
       settled = true;
       clearTimeout(timeoutId);
-      try { port?.disconnect(); } catch { /* Port may already be closed. */ }
+      try { port?.disconnect(); } catch { /* ignore */ }
       if (error) reject(error);
       else resolve();
     };
@@ -320,13 +332,161 @@ async function loadMedia() {
     videoHint = res.videoHint || null;
     render();
 
-    // Auto-refresh once shortly if background HLS probing is still running
     clearTimeout(probeRefreshTimer);
     if (allItems.some((i) => i.probeState === 'probing')) {
       probeRefreshTimer = setTimeout(loadMedia, 1200);
     }
   }
 }
+
+/* ================= Background Queue (Offscreen + OPFS) ================= */
+
+function renderQueue() {
+  const activeCount = bgJobs.filter((j) => ['preparing', 'downloading', 'paused', 'saving'].includes(j.state)).length;
+  const readyCount = bgJobs.filter((j) => j.state === 'ready').length;
+  const badgeTotal = activeCount + readyCount;
+
+  if (badgeTotal > 0) {
+    queueBadgeEl.hidden = false;
+    queueBadgeEl.textContent = badgeTotal > 9 ? '9+' : String(badgeTotal);
+  } else {
+    queueBadgeEl.hidden = true;
+  }
+
+  // Subtle floating bar inside main list view
+  if (activeCount > 0 || readyCount > 0) {
+    activeJobBarEl.hidden = false;
+    const firstActive = bgJobs.find((j) => ['preparing', 'downloading'].includes(j.state));
+    if (firstActive) {
+      activeJobTextEl.textContent = `${activeCount} mengunduh • ${firstActive.percent || 0}%`;
+    } else if (readyCount > 0) {
+      activeJobTextEl.textContent = `${readyCount} video siap disimpan`;
+    } else {
+      activeJobTextEl.textContent = `${activeCount} unduhan dijeda`;
+    }
+  } else {
+    activeJobBarEl.hidden = true;
+  }
+
+  queueSubEl.textContent = bgJobs.length > 0
+    ? `${activeCount} aktif • ${readyCount} siap disimpan`
+    : 'Antrean latar belakang';
+
+  if (bgJobs.length === 0) {
+    queueListEl.innerHTML = `
+      <div class="empty-state glass-card">
+        <div class="empty-title">Belum ada unduhan</div>
+        <div class="empty-desc">
+          Pilih aliran HLS lalu klik <strong>Mulai Unduh (.mp4)</strong>. Unduhan tetap berjalan meski popup ditutup.
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  queueListEl.innerHTML = bgJobs.map((job) => {
+    const isRunning = job.state === 'downloading' || job.state === 'preparing';
+    const isPaused = job.state === 'paused';
+    const isSaving = job.state === 'saving';
+    const isReady = job.state === 'ready';
+
+    let badge = '<span class="glass-badge glass-badge--hls">PROSES</span>';
+    if (isPaused) badge = '<span class="glass-badge glass-badge--dash">JEDA</span>';
+    else if (isSaving) badge = '<span class="glass-badge glass-badge--hls">MENYIMPAN</span>';
+    else if (isReady) badge = `<span class="glass-badge glass-badge--ready">SIAP ${escapeHtml((job.ext || '.mp4').toUpperCase().replace('.', ''))}</span>`;
+    else if (job.state === 'error') badge = '<span class="glass-badge glass-badge--warn">GAGAL</span>';
+    else if (job.state === 'cancelled') badge = '<span class="glass-badge">BATAL</span>';
+
+    const metaLine = isReady
+      ? `${escapeHtml(job.statusText)} • ${formatBytes(job.bytes)}`
+      : isSaving
+        ? `Memverifikasi penyimpanan • ${formatBytes(job.bytes)}`
+        : isRunning || isPaused
+          ? `${job.completed || 0}/${job.total || 0} seg • ${formatBytes(job.bytes)} • ${formatSpeed(job.speed)} • ETA ${formatDuration(job.etaSec)}`
+          : escapeHtml(job.statusText || job.error || '');
+
+    let actions = '';
+    if (isRunning) {
+      actions = `
+        <button class="glass-btn glass-btn--sm" data-job-action="pause" data-id="${escapeHtml(job.id)}">Jeda</button>
+        <button class="glass-btn glass-btn--danger glass-btn--sm" data-job-action="cancel" data-id="${escapeHtml(job.id)}">Batal</button>
+      `;
+    } else if (isPaused) {
+      actions = `
+        <button class="glass-btn glass-btn--primary glass-btn--sm" data-job-action="resume" data-id="${escapeHtml(job.id)}">Lanjut</button>
+        <button class="glass-btn glass-btn--danger glass-btn--sm" data-job-action="cancel" data-id="${escapeHtml(job.id)}">Batal</button>
+      `;
+    } else if (isSaving) {
+      actions = `
+        <button class="glass-btn glass-btn--primary glass-btn--sm" disabled>Menyimpan…</button>
+      `;
+    } else if (isReady) {
+      actions = `
+        <button class="glass-btn glass-btn--primary glass-btn--sm" data-job-action="save" data-id="${escapeHtml(job.id)}">Simpan (${escapeHtml(job.ext || '.mp4')})</button>
+        <button class="glass-btn glass-btn--sm" data-job-action="remove" data-id="${escapeHtml(job.id)}">Hapus</button>
+      `;
+    } else {
+      actions = `
+        <button class="glass-btn glass-btn--sm" data-job-action="retry" data-id="${escapeHtml(job.id)}">Coba Lagi</button>
+        <button class="glass-btn glass-btn--sm" data-job-action="remove" data-id="${escapeHtml(job.id)}">Hapus</button>
+      `;
+    }
+
+    return `
+      <article class="job-card glass-card ${isReady ? 'job-card--ready' : ''}">
+        <div class="job-head">
+          <div class="job-title" title="${escapeHtml(job.filename)}">${escapeHtml(job.filename)}</div>
+          ${badge}
+        </div>
+        ${(isRunning || isPaused || isReady || isSaving) ? `
+          <div class="progress-track">
+            <div class="progress-fill" style="width: ${Math.max(0, Math.min(100, job.percent || 0))}%"></div>
+          </div>
+        ` : ''}
+        <div class="job-meta">${metaLine}</div>
+        <div class="action-bar">${actions}</div>
+      </article>
+    `;
+  }).join('');
+}
+
+async function loadBgJobs() {
+  const res = await chrome.runtime.sendMessage({ type: 'BG_GET_JOBS' }).catch(() => null);
+  if (res?.ok && Array.isArray(res.jobs)) {
+    bgJobs = res.jobs;
+    renderQueue();
+  }
+}
+
+async function saveJobFromOpfs(job) {
+  if (!job?.id) return;
+  try {
+    const res = await chrome.runtime.sendMessage({
+      type: 'BG_SAVE_JOB',
+      jobId: job.id
+    });
+    if (!res?.ok) {
+      showToast(res?.error || 'Gagal menyimpan file.');
+    } else {
+      showToast('Menyimpan ke Downloads…');
+    }
+  } catch (err) {
+    showToast(err.message || 'Gagal menyimpan file.');
+  }
+}
+
+chrome.runtime.onMessage.addListener((message) => {
+  if (message?.type === 'BG_JOBS_UPDATED' && Array.isArray(message.jobs)) {
+    bgJobs = message.jobs;
+    renderQueue();
+  } else if (message?.type === 'BG_SAVE_RESULT') {
+    if (message.success) {
+      showToast(`Tersimpan: ${message.filename || 'video'}`);
+    } else {
+      showToast(message.error || 'Gagal menyimpan file.');
+    }
+  }
+});
 
 /* ================= Inline HLS Drawer Logic ================= */
 
@@ -373,29 +533,21 @@ function openHlsDrawer(item) {
   currentJob = item || { url: '', pageTitle: activeTab?.title || 'grabix-video', referer: activeTab?.url || '' };
   currentPlaylist = null;
   playlistUrlInput.value = currentJob.url || '';
-  filenameInput.value = sanitizeFilename(currentJob.pageTitle || 'grabix-video');
+  filenameInput.value = sanitizeFilename(currentJob.pageTitle || 'grabix-video').replace(/\.(mp4|ts)$/i, '');
   variantSection.hidden = true;
   streamSection.hidden = true;
   statusBanner.hidden = true;
 
-  listViewEl.classList.add('hidden-left');
-  hlsDrawerEl.classList.add('open');
-  hlsDrawerEl.setAttribute('aria-hidden', 'false');
+  showView('hls');
 
   if (currentJob.url) {
     handleParse();
   }
 }
 
-function closeHlsDrawer() {
-  if (activeEngine) {
-    activeEngine.cancel();
-    activeEngine = null;
-  }
+function closeDrawerToList() {
   cleanupHeaderRules();
-  hlsDrawerEl.classList.remove('open');
-  hlsDrawerEl.setAttribute('aria-hidden', 'true');
-  listViewEl.classList.remove('hidden-left');
+  showView('list');
 }
 
 async function fetchPlaylistText(url) {
@@ -430,28 +582,13 @@ function renderVariants(master) {
   if (first) first.click();
 }
 
-function renderSegmentMap(total) {
-  const capped = Math.min(total, 300);
-  segCells = [];
-  segmentMap.innerHTML = '';
-  const frag = document.createDocumentFragment();
-  for (let i = 0; i < capped; i++) {
-    const div = document.createElement('div');
-    div.className = 'seg-cell';
-    segCells.push(div);
-    frag.appendChild(div);
-  }
-  segmentMap.appendChild(frag);
-}
-
 function renderMediaPlaylist(playlist) {
   currentPlaylist = playlist;
   streamSection.hidden = false;
 
-  const outExt = playlist.isFmp4 ? '.mp4' : '.ts';
-  streamMetaLine.textContent = `${playlist.segments.length} segmen • ${formatDuration(playlist.totalDuration)} • ${outExt}`;
+  streamMetaLine.textContent = `${playlist.segments.length} segmen • ${formatDuration(playlist.totalDuration)}`;
 
-  const badges = [];
+  const badges = ['<span class="glass-badge glass-badge--hls">→ MP4</span>'];
   if (playlist.isLive) badges.push('<span class="glass-badge glass-badge--dash">LIVE</span>');
   if (playlist.unsupportedDrm) {
     badges.push('<span class="glass-badge glass-badge--warn">DRM</span>');
@@ -460,23 +597,17 @@ function renderMediaPlaylist(playlist) {
   }
   streamBadges.innerHTML = badges.join('');
 
-  progressBar.style.width = '0%';
-  progressStatus.textContent = playlist.unsupportedDrm ? 'DRM tidak didukung' : 'Siap';
-  progressPercent.textContent = '0%';
-  progressDetails.textContent = '0 B • 0 KB/s • ETA —';
-
-  startStreamBtn.disabled = playlist.unsupportedDrm || playlist.segments.length === 0;
-  startBlobBtn.disabled = playlist.unsupportedDrm || playlist.segments.length === 0;
+  startBgDownloadBtn.disabled = playlist.unsupportedDrm || playlist.segments.length === 0;
 
   if (playlist.unsupportedDrm) {
     showBanner(playlist.drmReason || 'Stream DRM tidak didukung.', 'error');
   } else if (playlist.isLive) {
-    showBanner('Live stream terdeteksi. Segmen saat ini yang akan dirakit.', 'warn');
+    showBanner('Live stream terdeteksi. Segmen saat ini yang akan dirakit ke .mp4.', 'warn');
+  } else if (playlist.isFmp4) {
+    showBanner(`Siap merakit ${playlist.segments.length} segmen fMP4 langsung ke .mp4.`, 'ok');
   } else {
-    showBanner(`Siap merakit ${playlist.segments.length} segmen ke ${outExt}.`, 'ok');
+    showBanner(`Siap mengunduh ${playlist.segments.length} segmen & transmux ke .mp4.`, 'ok');
   }
-
-  renderSegmentMap(playlist.segments.length);
 }
 
 async function loadMediaPlaylist(url) {
@@ -485,9 +616,6 @@ async function loadMediaPlaylist(url) {
     const text = await fetchPlaylistText(url);
     const parsed = parseM3u8(text, url);
     if (parsed.type === 'media') {
-      if (parsed.segments[0]?.url) {
-        await applyHeaderRuleForUrl(parsed.segments[0].url);
-      }
       renderMediaPlaylist(parsed);
     } else if (parsed.type === 'master') {
       renderVariants(parsed);
@@ -516,9 +644,6 @@ async function handleParse() {
       if (parsed.variants.length === 0) throw new Error('Master playlist kosong.');
       renderVariants(parsed);
     } else {
-      if (parsed.segments[0]?.url) {
-        await applyHeaderRuleForUrl(parsed.segments[0].url);
-      }
       renderMediaPlaylist(parsed);
     }
   } catch (err) {
@@ -529,69 +654,33 @@ async function handleParse() {
   }
 }
 
-function setRunningUi(running) {
-  startStreamBtn.disabled = running;
-  startBlobBtn.disabled = running;
-  parseBtn.disabled = running;
-  pauseBtn.hidden = !running;
-  cancelBtn.hidden = !running;
-  pauseBtn.textContent = 'Jeda';
-}
-
-async function startDownload(useDiskStream) {
+async function startBackgroundDownload() {
   if (!currentPlaylist || currentPlaylist.unsupportedDrm) return;
 
-  const ext = currentPlaylist.isFmp4 ? '.mp4' : '.ts';
-  const baseName = sanitizeFilename(filenameInput.value || currentJob?.pageTitle || 'grabix-video');
-  const fullFilename = baseName.toLowerCase().endsWith(ext) ? baseName : `${baseName}${ext}`;
-
-  let writable = null;
-  if (useDiskStream && typeof window.showSaveFilePicker === 'function') {
-    try {
-      const handle = await window.showSaveFilePicker({
-        suggestedName: fullFilename,
-        types: [{
-          description: currentPlaylist.isFmp4 ? 'MP4 Video' : 'MPEG-TS Video',
-          accept: { [currentPlaylist.isFmp4 ? 'video/mp4' : 'video/mp2t']: [ext] }
-        }]
-      });
-      writable = await handle.createWritable();
-    } catch (err) {
-      if (err.name === 'AbortError') return;
-      showToast('Beralih ke mode Blob');
-    }
-  }
-
-  segCells.forEach((c) => { c.className = 'seg-cell'; });
-  setRunningUi(true);
-
-  const engine = new HlsDownloadEngine(currentPlaylist, {
+  const baseName = sanitizeFilename(filenameInput.value || currentJob?.pageTitle || 'grabix-video')
+    .replace(/\.(mp4|ts)$/i, '');
+  const job = {
+    url: currentPlaylist.url || playlistUrlInput.value.trim(),
+    referer: currentJob?.referer || activeTab?.url || '',
+    pageTitle: baseName,
+    filename: baseName,
     concurrency: parseInt(concurrencySelect.value, 10) || 6,
-    onStatus: (text) => { progressStatus.textContent = text; },
-    onSegmentState: (idx, state) => {
-      if (segCells[idx]) segCells[idx].className = `seg-cell ${state}`;
-    },
-    onProgress: ({ completed, failed, total, percent, bytes, speed, etaSec }) => {
-      progressBar.style.width = `${percent}%`;
-      progressPercent.textContent = `${percent}%`;
-      progressDetails.textContent = `${completed}/${total}${failed ? ` (${failed} gagal)` : ''} • ${formatBytes(bytes)} • ${formatSpeed(speed)} • ETA ${formatDuration(etaSec)}`;
-    }
-  });
+    wantMp4: true,
+    playlist: currentPlaylist
+  };
 
-  activeEngine = engine;
+  startBgDownloadBtn.disabled = true;
   try {
-    const result = await engine.start({ writable, filename: fullFilename });
-    if (result?.cancelled) {
-      showBanner('Unduhan dibatalkan.', 'warn');
+    const res = await chrome.runtime.sendMessage({ type: 'BG_START_HLS_JOB', job });
+    if (res?.ok) {
+      showToast('Dimulai di latar belakang!');
+      await loadBgJobs();
+      showView('queue');
     } else {
-      showBanner(`Selesai! ${result.completed}/${result.total} segmen (${formatBytes(result.bytes)}).`, result.failed ? 'warn' : 'ok');
-      showToast('Video berhasil dirakit!');
+      showBanner(res?.error || 'Gagal memulai unduhan.', 'error');
     }
-  } catch (err) {
-    showBanner(err.message || 'Gagal mengunduh segmen.', 'error');
   } finally {
-    activeEngine = null;
-    setRunningUi(false);
+    startBgDownloadBtn.disabled = false;
   }
 }
 
@@ -621,6 +710,41 @@ mediaListEl.addEventListener('click', async (e) => {
   } else if (action === 'copy-cli') {
     await navigator.clipboard.writeText(buildYtDlpCommand(item));
     showToast('Perintah yt-dlp disalin');
+  }
+});
+
+queueListEl.addEventListener('click', async (e) => {
+  const btn = e.target.closest('button[data-job-action]');
+  if (!btn) return;
+  const jobId = btn.dataset.id;
+  const action = btn.dataset.jobAction;
+  const job = bgJobs.find((j) => j.id === jobId);
+  if (!job) return;
+
+  if (action === 'pause') {
+    await chrome.runtime.sendMessage({ type: 'BG_PAUSE_JOB', jobId });
+  } else if (action === 'resume') {
+    await chrome.runtime.sendMessage({ type: 'BG_RESUME_JOB', jobId });
+  } else if (action === 'cancel') {
+    await chrome.runtime.sendMessage({ type: 'BG_CANCEL_JOB', jobId });
+  } else if (action === 'remove') {
+    await chrome.runtime.sendMessage({ type: 'BG_REMOVE_JOB', jobId });
+  } else if (action === 'save') {
+    await saveJobFromOpfs(job);
+  } else if (action === 'retry') {
+    await chrome.runtime.sendMessage({ type: 'BG_REMOVE_JOB', jobId });
+    await chrome.runtime.sendMessage({
+      type: 'BG_START_HLS_JOB',
+      job: {
+        url: job.url,
+        referer: job.referer,
+        pageTitle: job.pageTitle,
+        filename: job.baseName,
+        concurrency: job.concurrency || 6,
+        wantMp4: true
+      }
+    });
+    showToast('Mengulang unduhan…');
   }
 });
 
@@ -656,6 +780,23 @@ clearBtnEl.addEventListener('click', async () => {
   showToast('Daftar dibersihkan');
 });
 
+openQueueBtnEl.addEventListener('click', async () => {
+  await loadBgJobs();
+  showView('queue');
+});
+
+activeJobBarEl.addEventListener('click', async () => {
+  await loadBgJobs();
+  showView('queue');
+});
+
+queueBackBtnEl.addEventListener('click', () => showView('list'));
+
+clearFinishedBtnEl.addEventListener('click', async () => {
+  await chrome.runtime.sendMessage({ type: 'BG_CLEAR_FINISHED' });
+  showToast('Riwayat selesai dibersihkan');
+});
+
 openCustomHlsBtnEl.addEventListener('click', () => {
   openHlsDrawer({
     url: '',
@@ -664,28 +805,12 @@ openCustomHlsBtnEl.addEventListener('click', () => {
   });
 });
 
-backToListBtnEl.addEventListener('click', closeHlsDrawer);
+backToListBtnEl.addEventListener('click', closeDrawerToList);
 parseBtn.addEventListener('click', handleParse);
 playlistUrlInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') handleParse();
 });
-startStreamBtn.addEventListener('click', () => startDownload(true));
-startBlobBtn.addEventListener('click', () => startDownload(false));
-
-pauseBtn.addEventListener('click', () => {
-  if (!activeEngine) return;
-  if (activeEngine.paused) {
-    activeEngine.resume();
-    pauseBtn.textContent = 'Jeda';
-  } else {
-    activeEngine.pause();
-    pauseBtn.textContent = 'Lanjut';
-  }
-});
-
-cancelBtn.addEventListener('click', () => {
-  if (activeEngine) activeEngine.cancel();
-});
+startBgDownloadBtn.addEventListener('click', startBackgroundDownload);
 
 drawerCopyCliBtnEl.addEventListener('click', async () => {
   const url = currentPlaylist?.url || playlistUrlInput.value.trim();
@@ -719,9 +844,10 @@ async function init() {
   activeTab = tabs[0] || null;
   if (activeTab) {
     tabStatusEl.textContent = activeTab.title || getHostname(activeTab.url) || 'Tab aktif';
-    await loadMedia();
+    await Promise.all([loadMedia(), loadBgJobs()]);
   } else {
     tabStatusEl.textContent = 'Tidak ada tab aktif';
+    await loadBgJobs();
     render();
   }
 }
