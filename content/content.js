@@ -120,9 +120,41 @@
     return { items, mainVideoHint };
   }
 
+  const isTopFrame = (() => {
+    try { return window === window.top; } catch { return false; }
+  })();
+
+  function getBestPageTitle() {
+    if (!isTopFrame) return '';
+
+    const candidates = [
+      document.querySelector('meta[property="og:title"]')?.getAttribute('content'),
+      document.querySelector('meta[name="twitter:title"]')?.getAttribute('content'),
+      document.querySelector('meta[itemprop="name"]')?.getAttribute('content'),
+      (() => {
+        const h1 = document.querySelector('h1');
+        if (!h1) return '';
+        const text = (h1.textContent || '').replace(/\s+/g, ' ').trim();
+        return text.length >= 4 && text.length <= 160 ? text : '';
+      })(),
+      document.title
+    ];
+
+    for (const raw of candidates) {
+      const text = (raw || '').replace(/\s+/g, ' ').trim();
+      if (!text) continue;
+      if (/^(embed|player|video|video player|iframe|index|watch|untitled|loading\.{0,3})$/i.test(text)) {
+        continue;
+      }
+      return text;
+    }
+    return '';
+  }
+
   function report() {
     const { items, mainVideoHint } = collect();
-    if (items.length === 0 && !mainVideoHint) return;
+    const pageTitle = getBestPageTitle();
+    if (items.length === 0 && !mainVideoHint && !pageTitle) return;
 
     const hintHash = mainVideoHint
       ? `${mainVideoHint.isBlob ? 'B' : 'H'}|${Math.round(mainVideoHint.duration)}|${mainVideoHint.width}x${mainVideoHint.height}|${mainVideoHint.isPlaying ? 1 : 0}`
@@ -130,7 +162,7 @@
     const itemsHash = items
       .map((i) => `${i.url}|${i.isMainVideo ? 1 : 0}|${i.isPlaying ? 1 : 0}`)
       .join(';;');
-    const hash = `${hintHash}###${itemsHash}`;
+    const hash = `${pageTitle}###${hintHash}###${itemsHash}`;
 
     if (hash === lastSentHash) return;
     lastSentHash = hash;
@@ -138,7 +170,8 @@
     try {
       chrome.runtime.sendMessage({
         type: 'CONTENT_MEDIA_FOUND',
-        pageTitle: document.title || '',
+        isTopFrame,
+        pageTitle,
         pageUrl: location.href,
         items,
         mainVideoHint

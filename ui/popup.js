@@ -3,6 +3,7 @@ import {
   formatDuration,
   formatSpeed,
   getHostname,
+  cleanVideoTitle,
   sanitizeFilename,
   suggestFilename,
   buildYtDlpCommand,
@@ -529,11 +530,21 @@ async function cleanupHeaderRules() {
   activeRuleIds = [];
 }
 
+function resolveBestTitle(item) {
+  return cleanVideoTitle(item?.pageTitle) || cleanVideoTitle(activeTab?.title) || '';
+}
+
 function openHlsDrawer(item) {
-  currentJob = item || { url: '', pageTitle: activeTab?.title || 'grabix-video', referer: activeTab?.url || '' };
+  const bestTitle = resolveBestTitle(item);
+  currentJob = {
+    ...(item || {}),
+    url: item?.url || '',
+    pageTitle: bestTitle,
+    referer: item?.referer || activeTab?.url || ''
+  };
   currentPlaylist = null;
   playlistUrlInput.value = currentJob.url || '';
-  filenameInput.value = sanitizeFilename(currentJob.pageTitle || 'grabix-video').replace(/\.(mp4|ts)$/i, '');
+  filenameInput.value = sanitizeFilename(bestTitle || 'grabix-video').replace(/\.(mp4|ts)$/i, '');
   variantSection.hidden = true;
   streamSection.hidden = true;
   statusBanner.hidden = true;
@@ -657,8 +668,9 @@ async function handleParse() {
 async function startBackgroundDownload() {
   if (!currentPlaylist || currentPlaylist.unsupportedDrm) return;
 
-  const baseName = sanitizeFilename(filenameInput.value || currentJob?.pageTitle || 'grabix-video')
-    .replace(/\.(mp4|ts)$/i, '');
+  const baseName = sanitizeFilename(
+    filenameInput.value || resolveBestTitle(currentJob) || 'grabix-video'
+  ).replace(/\.(mp4|ts)$/i, '');
   const job = {
     url: currentPlaylist.url || playlistUrlInput.value.trim(),
     referer: currentJob?.referer || activeTab?.url || '',

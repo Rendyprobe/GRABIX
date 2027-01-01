@@ -1,5 +1,6 @@
 import {
   classifyMedia,
+  cleanVideoTitle,
   hashString,
   normalizeMediaUrl,
   getUrlFilename,
@@ -9,6 +10,7 @@ import { parseM3u8 } from '../lib/m3u8-parser.js';
 
 const STORAGE_PREFIX = 'tab_media_';
 const HINT_PREFIX = 'tab_hint_';
+const META_PREFIX = 'tab_meta_';
 const MAX_ITEMS_PER_TAB = 150;
 const MAX_PROBE_BYTES = 512 * 1024;
 const PROBE_TIMEOUT_MS = 5000;
@@ -29,6 +31,54 @@ function storageKey(tabId) {
 
 function hintKey(tabId) {
   return `${HINT_PREFIX}${tabId}`;
+}
+
+function metaKey(tabId) {
+  return `${META_PREFIX}${tabId}`;
+}
+
+async function loadTabMeta(tabId) {
+  if (tabMetaCache.has(tabId)) {
+    return tabMetaCache.get(tabId);
+  }
+  try {
+    const key = metaKey(tabId);
+    const data = await chrome.storage.session.get(key);
+    const meta = data[key] || { title: '', url: '' };
+    tabMetaCache.set(tabId, meta);
+    return meta;
+  } catch {
+    return { title: '', url: '' };
+  }
+}
+
+async function saveTabMeta(tabId, meta) {
+  const cleanedTitle = cleanVideoTitle(meta.title || '');
+  const prev = await loadTabMeta(tabId);
+  const next = {
+    title: cleanedTitle || prev.title || '',
+    url: meta.url || prev.url || ''
+  };
+  tabMetaCache.set(tabId, next);
+  chrome.storage.session.set({ [metaKey(tabId)]: next }).catch(() => {});
+  return next;
+}
+
+async function backfillTabTitles(tabId, title) {
+  const cleaned = cleanVideoTitle(title);
+  if (!cleaned) return;
+  const map = await loadTabItems(tabId);
+  let changed = false;
+  for (const [id, item] of map.entries()) {
+    if (!cleanVideoTitle(item.pageTitle)) {
+      item.pageTitle = cleaned;
+      map.set(id, item);
+      changed = true;
+    }
+  }
+  if (changed) {
+    await saveTabItems(tabId, map);
+  }
 }
 
 function getOrCreateMap(container, tabId) {
@@ -187,6 +237,7 @@ function recordSegmentActivity(tabId, urlStr) {
 /* ================= Dynamic DNR Header Helper ================= */
 
 const DNR_RULE_BASE_ID = 9100;
+const dnrRuleRefCounts = new Map(); // ruleId -> active user count
 
 async function applyHeaderRule(targetHost, referer, origin) {
   if (!targetHost || (!referer && !origin)) return null;
@@ -218,6 +269,7 @@ async function applyHeaderRule(targetHost, referer, origin) {
       removeRuleIds: [ruleId],
       addRules: [rule]
     });
+    dnrRuleRefCounts.set(ruleId, (dnrRuleRefCounts.get(ruleId) || 0) + 1);
     return ruleId;
   } catch (err) {
     console.warn('GRABIX DNR rule failed:', err);
@@ -227,6 +279,12 @@ async function applyHeaderRule(targetHost, referer, origin) {
 
 async function clearHeaderRule(ruleId) {
   if (!ruleId) return;
+  const nextCount = (dnrRuleRefCounts.get(ruleId) || 1) - 1;
+  if (nextCount > 0) {
+    dnrRuleRefCounts.set(ruleId, nextCount);
+    return;
+  }
+  dnrRuleRefCounts.delete(ruleId);
   try {
     await chrome.declarativeNetRequest.updateSessionRules({
       removeRuleIds: [ruleId]
@@ -393,7 +451,7 @@ async function recordMedia(tabId, entry) {
   const id = hashString(`${normalized}`);
   const map = await loadTabItems(tabId);
   const existing = map.get(id);
-  const tabMeta = tabMetaCache.get(tabId) || {};
+  const tabMeta = await loadTabMeta(tabId);
   const childMap = tabChildToMaster.get(tabId);
 
   const merged = {
@@ -403,7 +461,7 @@ async function recordMedia(tabId, entry) {
     contentType: entry.contentType || existing?.contentType || '',
     size: Number.isFinite(entry.size) && entry.size > 0 ? entry.size : (existing?.size || 0),
     filename: entry.filename || existing?.filename || getUrlFilename(normalized),
-    pageTitle: entry.pageTitle || existing?.pageTitle || tabMeta.title || '',
+    pageTitle: cleanVideoTitle(entry.pageTitle) || cleanVideoTitle(existing?.pageTitle) || cleanVideoTitle(tabMeta.title) || '',
     pageUrl: entry.pageUrl || existing?.pageUrl || tabMeta.url || '',
     referer: entry.referer || existing?.referer || tabMeta.url || '',
     origin: entry.origin || existing?.origin || '',
@@ -529,19 +587,22 @@ chrome.webRequest.onErrorOccurred.addListener(
 
 // 3. Track tab metadata & clear on full navigation / close
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  if (tab?.title || tab?.url) {
-    tabMetaCache.set(tabId, {
-      title: tab.title || '',
-      url: tab.url || ''
-    });
-  }
   if (changeInfo.status === 'loading' && changeInfo.url) {
     clearTabState(tabId);
+    tabMetaCache.delete(tabId);
+    chrome.storage.session.remove(metaKey(tabId)).catch(() => {});
+  }
+  if (tab?.title || tab?.url) {
+    saveTabMeta(tabId, { title: tab.title || '', url: tab.url || '' });
+    if (tab.title) {
+      backfillTabTitles(tabId, tab.title);
+    }
   }
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabMetaCache.delete(tabId);
+  chrome.storage.session.remove(metaKey(tabId)).catch(() => {});
   clearTabState(tabId);
 });
 
@@ -799,6 +860,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       case 'CONTENT_MEDIA_FOUND': {
         const tabId = sender.tab?.id;
         if (typeof tabId === 'number') {
+          const isTop = message.isTopFrame !== false && sender.frameId === 0;
+          const bestTitle = isTop ? cleanVideoTitle(message.pageTitle || '') : '';
+          if (bestTitle) {
+            await saveTabMeta(tabId, { title: bestTitle, url: message.pageUrl || '' });
+            await backfillTabTitles(tabId, bestTitle);
+          }
           if (message.mainVideoHint) {
             tabVideoHintCache.set(tabId, message.mainVideoHint);
             chrome.storage.session.set({ [hintKey(tabId)]: message.mainVideoHint }).catch(() => {});
@@ -810,7 +877,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               await recordMedia(tabId, {
                 url: item.url,
                 kind,
-                pageTitle: message.pageTitle || '',
+                pageTitle: bestTitle,
                 pageUrl: message.pageUrl || '',
                 referer: message.pageUrl || '',
                 duration: item.duration || 0,
@@ -832,6 +899,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const tabId = message.tabId;
         const map = await loadTabItems(tabId);
         const videoHint = await loadTabHint(tabId);
+        let tabMeta = await loadTabMeta(tabId);
+        if (!cleanVideoTitle(tabMeta.title) && typeof tabId === 'number' && tabId >= 0) {
+          try {
+            const tab = await chrome.tabs.get(tabId);
+            if (tab?.title) {
+              tabMeta = await saveTabMeta(tabId, { title: tab.title, url: tab.url || '' });
+            }
+          } catch {
+            // ignore
+          }
+        }
+        const fallbackTitle = cleanVideoTitle(tabMeta.title);
+        if (fallbackTitle) {
+          await backfillTabTitles(tabId, fallbackTitle);
+        }
         const list = Array.from(map.values())
           .map((item) => enrichItemWithRuntimeSignals(tabId, item))
           .sort((a, b) => b.timestamp - a.timestamp);

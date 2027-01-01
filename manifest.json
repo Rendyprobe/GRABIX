@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAl4iu6Y+oLiT5B24x4AHCp1l0wry/9vlL2Y7mLA4KY3zEMPEP8HSrWPUyI3azEYHQiRMFJpyGA5n63I6bykeEuf8v/Nu/W+HHjGd2tn5QUZPk6N9TOjs2Uk5pp1HwS2+ldDcYDrCBrSPBXxsPqSg0F5HVS0KP46WWjZHVRu9K+B6+8zNalgco1jBiRgjA/8jMDbDSqwFBIFnfCBL6lCbwjfOl271kUEMiHVUTsljV+cnfT7EOwvLX2kuC0sA6Uh4pQWSCEqOd+qIdsEBB783doeXwuU+DoPmlgLl4tQQq9km1Sra0dqSqOlDVt4jClUJCTlgMkZnS0ZJE6FoYT7d25QIDAQAB",
   "name": "GRABIX — Liquid Glass Media Downloader",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "HLS downloader for web media with background offscreen downloads & MP4 transmuxing, plus optional YouTube helper.",
   "icons": {
     "16": "icons/icon16.png",

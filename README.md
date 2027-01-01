@@ -95,6 +95,7 @@ GRABIX/
 │   ├── media-utils.js         # Klasifikasi media, scoring, sanitasi nama, CLI builder
 │   ├── m3u8-parser.js         # Parser HLS Master & Media Playlist
 │   ├── hls-downloader.js      # Engine download paralel, retry, transmux mux.js, OPFS/disk write
+│   ├── mp4-seek-fix.js        # Finalizer indeks seek fMP4 (mfra/tfra/mfro + durasi + mfhd)
 │   └── vendor/
 │       └── mux.min.js         # Transmuxer lokal TS → MP4 (Brightcove mux.js v7.0.3)
 ├── offscreen/
@@ -121,6 +122,7 @@ GRABIX/
 - **Format output HLS:**
   - Aliran **fMP4 HLS** (`.m4s` + `#EXT-X-MAP`) langsung dirakit sebagai **`.mp4`**.
   - Aliran **MPEG-TS HLS** (`.ts`) otomatis di-transmux ke **`.mp4`** menggunakan `mux.js` bawaan di `lib/vendor/mux.min.js` (dengan cadangan `.ts` jika suatu stream gagal di-transmux).
+  - Indeks seek fMP4 (`mfra`/`tfra`/`mfro`), durasi `mvhd`/`mehd`/`tkhd`/`mdhd`, dan nomor urut `mfhd` otomatis diperbaiki oleh `lib/mp4-seek-fix.js` agar video hasil unduhan dapat di-*seek* (loncat ke menit tertentu) dengan baik.
 - **Paket tetap kecil:** Tidak membutuhkan Node.js/npm. ZIP hanya memuat skrip helper kecil dan `mux.min.js` (~113 KB). Skrip setup memasang `yt-dlp` dan runtime Deno di folder data pengguna, sehingga ZIP tetap ringan.
 - **Pengembangan berikutnya:** Dukungan penggabungan track audio terpisah (multi-track HLS) dan dukungan MPEG-DASH (`.mpd`).
 

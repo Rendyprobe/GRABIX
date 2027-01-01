@@ -151,11 +151,23 @@ async function runJob(jobInput) {
       throw new Error(playlist.drmReason || 'Stream DRM tidak didukung.');
     }
 
-    if (playlist.segments?.[0]?.url) {
-      await applyHeaderRuleForUrl(playlist.segments[0].url, referer, ruleIds);
-    }
-    if (playlist.initMap?.url) {
-      await applyHeaderRuleForUrl(playlist.initMap.url, referer, ruleIds);
+    // Register Referer/Origin header rules for EVERY unique host used by segments, keys, and initMap
+    const hostSeen = new Set();
+    const registerHost = async (uStr) => {
+      if (!uStr) return;
+      try {
+        const h = new URL(uStr).hostname;
+        if (hostSeen.has(h)) return;
+        hostSeen.add(h);
+        await applyHeaderRuleForUrl(uStr, referer, ruleIds);
+      } catch {
+        // ignore invalid URL
+      }
+    };
+    if (playlist.initMap?.url) await registerHost(playlist.initMap.url);
+    for (const seg of playlist.segments || []) {
+      await registerHost(seg.url);
+      if (seg.encryption?.uri) await registerHost(seg.encryption.uri);
     }
 
     meta.total = playlist.segments?.length || 0;
@@ -209,6 +221,8 @@ async function runJob(jobInput) {
       }
       meta.state = 'ready';
       meta.percent = 100;
+      meta.completed = typeof result.completed === 'number' ? result.completed : meta.completed;
+      meta.failed = typeof result.failed === 'number' ? result.failed : meta.failed;
       meta.bytes = writtenFile.size;
       meta.ext = result.ext || meta.ext;
       meta.mimeType = result.mimeType || (meta.ext === '.mp4' ? 'video/mp4' : 'video/mp2t');
